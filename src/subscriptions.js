@@ -26,6 +26,7 @@ const path = require('path');
 const store = require('./store');
 const { periodRange } = require('./report');
 const { ROOT, readJson, writeJson } = require('./paths');
+const { isSafeKey } = require('./validate');
 
 const SUBS_FILE = path.join(ROOT, 'subscriptions.json');
 const DAY = 86400000;
@@ -57,33 +58,58 @@ function defaultConfig() {
     return { fees: JSON.parse(JSON.stringify(DEFAULT_FEES)) };
 }
 
+// Fees are keyed by provider and plan name, both of which can arrive from an
+// untrusted JSON body (dashboard POST) or file. Only identifier-like keys are
+// accepted (isSafeKey also rules out __proto__/constructor/prototype), values
+// must be finite non-negative USD amounts, and the table is size-bounded.
+const MAX_PROVIDERS = 32;
+const MAX_PLANS = 64;
+const MAX_FEE = 1e6;
+
+function validFee(v) {
+    return typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= MAX_FEE;
+}
+
+// Merge `incoming` ({provider: {plan: usd}}) into `fees` in place, skipping
+// every bad key/value. Never touches Object.prototype.
+function mergeFees(fees, incoming) {
+    if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) return;
+    for (const provider of Object.keys(incoming)) {
+        if (!isSafeKey(provider)) continue;
+        const plans = incoming[provider];
+        if (!plans || typeof plans !== 'object' || Array.isArray(plans)) continue;
+        if (!Object.hasOwn(fees, provider)) {
+            if (Object.keys(fees).length >= MAX_PROVIDERS) continue;
+            fees[provider] = {};
+        }
+        const table = fees[provider];
+        for (const plan of Object.keys(plans)) {
+            if (!isSafeKey(plan)) continue;
+            // Numbers (or numeric strings from the CLI) only.
+            const raw = plans[plan];
+            const v = typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : raw;
+            if (!validFee(v)) continue;
+            if (!Object.hasOwn(table, plan) && Object.keys(table).length >= MAX_PLANS) continue;
+            table[plan] = v;
+        }
+    }
+}
+
 // Stored config deep-merged over the seeded defaults, so new default plans
 // appear automatically and the user only overrides what they set.
 function loadConfig() {
     const cfg = defaultConfig();
     const stored = readJson(SUBS_FILE, null);
-    if (stored && stored.fees) {
-        for (const provider of Object.keys(stored.fees)) {
-            cfg.fees[provider] = { ...(cfg.fees[provider] || {}), ...stored.fees[provider] };
-        }
-    }
+    if (stored && stored.fees) mergeFees(cfg.fees, stored.fees);
     return cfg;
 }
 
 // Merge a partial { fees: { provider: { plan: usd } } } and persist. Numbers
-// only; non-numeric fee values are rejected so the file can't be corrupted.
+// only; bad keys and non-numeric fee values are skipped so the file can't be
+// corrupted or polluted.
 function saveConfig(partial) {
     const cfg = loadConfig();
-    if (partial && partial.fees) {
-        for (const provider of Object.keys(partial.fees)) {
-            const incoming = partial.fees[provider] || {};
-            cfg.fees[provider] = cfg.fees[provider] || {};
-            for (const plan of Object.keys(incoming)) {
-                const v = Number(incoming[plan]);
-                if (Number.isFinite(v) && v >= 0) cfg.fees[provider][plan] = v;
-            }
-        }
-    }
+    if (partial && partial.fees) mergeFees(cfg.fees, partial.fees);
     writeJson(SUBS_FILE, { fees: cfg.fees });
     return cfg;
 }
@@ -115,9 +141,9 @@ function detectChatgpt() {
     };
 }
 
-// Claude plan from ~/.claude/.credentials.json (Claude Code OAuth).
-function detectClaude() {
-    const file = path.join(os.homedir(), '.claude', '.credentials.json');
+// Claude plan from <config dir>/.credentials.json (Claude Code OAuth; CLAUDE_CONFIG_DIR aware).
+function detectClaude(opts = {}) {
+    const file = require('./claude-config').credentialsFile(opts.env || process.env, opts.home || os.homedir());
     const cred = readJson(file, null);
     const oauth = cred && cred.claudeAiOauth;
     if (!oauth) return { provider: 'claude', plan: null, source: 'claude .credentials.json (not found)' };
@@ -143,8 +169,9 @@ function detectPlans() {
 
 function feeFor(cfg, provider, plan) {
     if (!provider || !plan) return null;
+    if (!Object.hasOwn(cfg.fees, provider)) return null;
     const table = cfg.fees[provider];
-    if (!table || !(plan in table)) return null;
+    if (!table || !Object.hasOwn(table, plan)) return null;
     return table[plan];
 }
 

@@ -11,17 +11,37 @@
 
 const fs = require('fs');
 const store = require('./store');
+const { validateRecord } = require('./validate');
+const { costFor } = require('./pricing');
 
-// Minimal validity: a record must carry a stable id and an ISO timestamp
-// (the store keys files by ts month). Anything else is counted invalid and
-// skipped rather than poisoning the store.
+// Every line goes through the shared record validator (validate.js): stable id,
+// ISO ts, finite bounded token/cost numbers, capped strings. Anything else is
+// counted invalid and skipped rather than poisoning the store. The ledger is
+// untrusted input (another machine, a shared file), so records are rebuilt from
+// known fields only and a hostile __proto__/extra key never reaches the store.
 function valid(r) {
-    return r && typeof r.id === 'string' && r.id
-        && typeof r.ts === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(r.ts);
+    return validateRecord(r) !== null;
+}
+
+// Cap per-line size so one huge line cannot exhaust memory in JSON.parse.
+const MAX_LINE = 64 * 1024;
+
+// The imported cost is not trusted when the model is priced locally: it is
+// recomputed from this machine's pricing table (opts.table; an empty table
+// falls through to the builtin Claude prices). Unpriced models keep the
+// imported cost, which validateRecord has already bounded.
+function repriced(r, table) {
+    const { cost, priced } = costFor(table, r.model, r.provider, {
+        input: r.input || 0, output: r.output || 0, cacheRead: r.cacheRead || 0,
+        cacheWrite: r.cacheWrite || 0, cacheWrite1h: r.cacheWrite1h || 0,
+    });
+    if (!priced || !Number.isFinite(cost)) return r;
+    return { ...r, cost, priced: true };
 }
 
 function importLedger(files, opts = {}) {
     const dryRun = !!opts.dryRun;
+    const table = opts.table && typeof opts.table === 'object' ? opts.table : {};
     const existing = store.loadIds();
     const seen = new Set();
     const fresh = [];
@@ -34,11 +54,12 @@ function importLedger(files, opts = {}) {
             if (!line.trim()) continue;
             total++;
             let r;
-            try { r = JSON.parse(line); } catch { invalid++; continue; }
-            if (!valid(r)) { invalid++; continue; }
+            if (line.length > MAX_LINE) { invalid++; continue; }
+            try { r = validateRecord(JSON.parse(line)); } catch { r = null; }
+            if (!r) { invalid++; continue; }
             if (existing.has(r.id) || seen.has(r.id)) { duplicate++; continue; }
             seen.add(r.id);
-            fresh.push(r);
+            fresh.push(repriced(r, table));
         }
     }
 

@@ -33,7 +33,8 @@ async function serveIngest() {
         let raw = '';
         req.on('data', (c) => { raw += c; });
         req.on('end', () => {
-            const records = JSON.parse(raw);
+            const body = JSON.parse(raw);
+            const records = Array.isArray(body) ? body : body.records; // v2 envelope or legacy array
             requests.push(records);
             res.writeHead(200, { 'content-type': 'application/json' });
             res.end(JSON.stringify({ added: records.length, duplicate: 0, invalid: 0 }));

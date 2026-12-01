@@ -8,25 +8,101 @@
 // process alive on its own.
 
 const http = require('http');
+const crypto = require('crypto');
 const { report } = require('./report');
 const { sync } = require('./collectors');
 const subs = require('./subscriptions');
+const { isSafeKey } = require('./validate');
 
 const PERIODS = new Set(['today', 'week', 'month', 'year', 'all']);
 const GROUPINGS = new Set(['agent', 'model', 'agent-model', 'project', 'day', 'month']);
 
+const MAX_BODY = 64 * 1024; // the largest legitimate body is a small fees object
+const HOST_RE = /^(127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/i;
+
+// Defense in depth for a local-only server: no CORS (a cross-origin page can
+// neither read responses nor pass a preflight), no sniffing, no caching.
+const BASE_HEADERS = {
+    'x-content-type-options': 'nosniff',
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'cross-origin-resource-policy': 'same-origin',
+};
+
 function json(res, status, body) {
-    res.writeHead(status, { 'content-type': 'application/json' });
+    res.writeHead(status, { ...BASE_HEADERS, 'content-type': 'application/json' });
     res.end(JSON.stringify(body));
 }
 
+// Resolves { body } (parsed JSON object), or { error, status }. Enforces the
+// size cap while streaming, so an oversized body is cut off, not buffered.
 function readBody(req) {
     return new Promise((resolve) => {
-        let d = '';
-        req.on('data', (c) => { d += c; if (d.length > 1e6) req.destroy(); });
-        req.on('end', () => { try { resolve(d ? JSON.parse(d) : {}); } catch { resolve(null); } });
-        req.on('error', () => resolve(null));
+        const chunks = [];
+        let size = 0;
+        let done = false;
+        const finish = (v) => { if (!done) { done = true; resolve(v); } };
+        req.on('data', (c) => {
+            size += c.length;
+            if (size > MAX_BODY) {
+                // Stop buffering; the 413 is sent with `connection: close`, and
+                // whatever the client is still streaming is dropped with the socket.
+                finish({ error: 'body too large', status: 413 });
+                chunks.length = 0;
+                return;
+            }
+            if (!done) chunks.push(c);
+        });
+        req.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            try {
+                const body = text ? JSON.parse(text) : {};
+                if (!body || typeof body !== 'object' || Array.isArray(body)) {
+                    return finish({ error: 'expected a JSON object', status: 400 });
+                }
+                finish({ body });
+            } catch { finish({ error: 'invalid JSON', status: 400 }); }
+        });
+        req.on('error', () => finish({ error: 'read error', status: 400 }));
     });
+}
+
+// Host must be loopback AND carry the port this server is bound to: a DNS
+// rebinding attack reaches us with the attacker's hostname in Host.
+function hostAllowed(req, server) {
+    const m = HOST_RE.exec(String(req.headers.host || ''));
+    if (!m) return false;
+    const addr = server.address();
+    if (!addr || typeof addr !== 'object') return false;
+    return (m[2] === undefined ? 80 : Number(m[2])) === addr.port;
+}
+
+// An oversized body gets 413 and the connection is closed behind it.
+function bodyError(res, parsed) {
+    if (parsed.status === 413) {
+        res.writeHead(413, { ...BASE_HEADERS, 'content-type': 'application/json', connection: 'close' });
+        res.end(JSON.stringify({ error: parsed.error }), () => res.req.destroy());
+        return;
+    }
+    json(res, parsed.status, { error: parsed.error });
+}
+
+// Every provider and plan name in a fees payload must be a plain identifier:
+// __proto__/constructor/prototype and anything exotic is refused outright.
+function feesKeysSafe(fees) {
+    for (const provider of Object.keys(fees)) {
+        if (!isSafeKey(provider)) return false;
+        const plans = fees[provider];
+        if (!plans || typeof plans !== 'object' || Array.isArray(plans)) return false;
+        for (const plan of Object.keys(plans)) if (!isSafeKey(plan)) return false;
+    }
+    return true;
+}
+
+function tokenOk(req, token) {
+    const got = req.headers['x-tt-token'];
+    if (typeof got !== 'string' || got.length !== token.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(got), Buffer.from(token));
 }
 
 const PAGE = `<!doctype html>
@@ -140,12 +216,21 @@ const PAGE = `<!doctype html>
 const PERIODS = ['today', 'week', 'month', 'year', 'all'];
 let period = 'today';
 
-const fmtNum = n => n >= 1e9 ? (n / 1e9).toFixed(2) + 'B'
+// Every value that reaches innerHTML is either escaped (esc) or a number that
+// went through num(): record fields are untrusted (agent transcripts, inbox
+// files, imports), so nothing from the API is ever interpolated raw.
+const TOKEN = __TT_TOKEN__;
+const num = x => { x = Number(x); return Number.isFinite(x) ? x : 0; };
+const fmtNum = n => { n = num(n); return n >= 1e9 ? (n / 1e9).toFixed(2) + 'B'
   : n >= 1e6 ? (n / 1e6).toFixed(2) + 'M'
-  : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n);
-const fmtCost = c => c == null ? '—' : (c < 0 ? '-' : '') + (Math.abs(c) === 0 ? '$0.00'
-  : Math.abs(c) < 0.01 ? '<$0.01' : '$' + Math.abs(c).toFixed(2));
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n); };
+const fmtCost = c => { if (c == null) return '—'; c = num(c); return (c < 0 ? '-' : '') + (Math.abs(c) === 0 ? '$0.00'
+  : Math.abs(c) < 0.01 ? '<$0.01' : '$' + Math.abs(c).toFixed(2)); };
+const fmtX = c => c == null ? '—' : num(c).toFixed(1) + 'x';
+const esc = s => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const getJson = url => fetch(url).then(x => x.json());
+const postJson = (url, body) => fetch(url, { method: 'POST',
+  headers: { 'content-type': 'application/json', 'x-tt-token': TOKEN }, body: JSON.stringify(body || {}) });
 
 const nav = document.getElementById('periods');
 for (const p of PERIODS) {
@@ -155,16 +240,19 @@ for (const p of PERIODS) {
   nav.appendChild(b);
 }
 
-const sign = c => c == null ? '' : c >= 0 ? 'pos' : 'neg';
-const tr = (cells, cls) => '<tr' + (cls ? ' class="' + cls + '"' : '') + '>'
-  + cells.map(c => typeof c === 'object'
-      ? '<td class="' + (c.cls || '') + '">' + c.v + '</td>'
-      : '<td>' + c + '</td>').join('') + '</tr>';
+const sign = c => c == null ? '' : num(c) >= 0 ? 'pos' : 'neg';
+// Every cell is escaped. {html} is reserved for fragments built here from
+// numbers and escaped strings only (never from raw API values).
+const tr = (cells, cls) => '<tr' + (cls ? ' class="' + esc(cls) + '"' : '') + '>'
+  + cells.map(c => c !== null && typeof c === 'object'
+      ? '<td class="' + esc(c.cls || '') + '">' + (c.html !== undefined ? c.html : esc(c.v)) + '</td>'
+      : '<td>' + esc(c) + '</td>').join('') + '</tr>';
 
 // hand-rolled SVG bar chart (zero-dep). data: [{label, value}]
 function barChart(data) {
   if (!data.length) return '<div class="hint">no data for this period</div>';
   const W = 720, H = 150, padB = 18, padL = 4;
+  data = data.map(d => ({ label: String(d.label), value: num(d.value) }));
   const max = Math.max(...data.map(d => d.value), 0) || 1;
   const n = data.length, gap = n > 60 ? 1 : 2;
   const bw = Math.max(1, (W - padL - (n - 1) * gap) / n);
@@ -184,40 +272,40 @@ function barChart(data) {
 }
 
 function kpi(k, v, cls) {
-  return '<div class="kpi"><div class="k">' + k + '</div><div class="v ' + (cls || '') + '">' + v + '</div></div>';
+  return '<div class="kpi"><div class="k">' + esc(k) + '</div><div class="v ' + esc(cls || '') + '">' + esc(v) + '</div></div>';
 }
 
 async function load() {
   for (const b of nav.children) b.classList.toggle('active', b.textContent === period);
   const by = document.getElementById('by').value;
   const [r, daily, sub] = await Promise.all([
-    fetch('/api/' + period + '?by=' + encodeURIComponent(by)).then(x => x.json()),
-    fetch('/api/' + period + '?by=day').then(x => x.json()),
-    fetch('/api/subsidy?period=' + period).then(x => x.json()),
+    getJson('/api/' + period + '?by=' + encodeURIComponent(by)),
+    getJson('/api/' + period + '?by=day'),
+    getJson('/api/subsidy?period=' + period),
   ]);
-  document.getElementById('label').textContent = r.label;
+  document.getElementById('label').textContent = String(r.label);
 
   // KPIs
   document.getElementById('kpis').innerHTML =
     kpi('API spend', fmtCost(r.total.cost))
     + kpi('requests', fmtNum(r.total.requests))
     + kpi('net subsidy', fmtCost(sub.totals.net), sign(sub.totals.net))
-    + kpi('coverage', sub.totals.coverage == null ? '—' : sub.totals.coverage.toFixed(1) + 'x');
+    + kpi('coverage', fmtX(sub.totals.coverage));
 
   // daily chart
   document.getElementById('dailychart').innerHTML =
     barChart(daily.rows.map(d => ({ label: d.key, value: d.cost })));
 
   // breakdown table with inline share bars
-  const maxCost = Math.max(...r.rows.map(g => g.cost), 0) || 1;
-  const cells = g => [{ v: esc(g.key), cls: 'mono' }, g.requests, fmtNum(g.input), fmtNum(g.output),
+  const maxCost = Math.max(...r.rows.map(g => num(g.cost)), 0) || 1;
+  const cells = g => [{ v: g.key, cls: 'mono' }, num(g.requests), fmtNum(g.input), fmtNum(g.output),
     fmtNum(g.cacheRead), fmtNum(g.cacheWrite),
-    { v: fmtCost(g.cost) + ' <span class="sharebar" style="width:' + (g.cost / maxCost * 60).toFixed(1) + 'px"></span>' }];
+    { html: esc(fmtCost(g.cost)) + ' <span class="sharebar" style="width:' + (Math.max(num(g.cost), 0) / maxCost * 60).toFixed(1) + 'px"></span>' }];
   document.getElementById('out').innerHTML =
     '<tr>' + [by, 'reqs', 'input', 'output', 'cache r', 'cache w', 'cost']
-      .map(h => '<th>' + h + '</th>').join('') + '</tr>'
+      .map(h => '<th>' + esc(h) + '</th>').join('') + '</tr>'
     + r.rows.map(g => tr(cells(g))).join('')
-    + tr([{ v: 'TOTAL' }, r.total.requests, fmtNum(r.total.input), fmtNum(r.total.output),
+    + tr([{ v: 'TOTAL' }, num(r.total.requests), fmtNum(r.total.input), fmtNum(r.total.output),
         fmtNum(r.total.cacheRead), fmtNum(r.total.cacheWrite), { v: fmtCost(r.total.cost) }], 'total');
 
   renderSubsidy(sub);
@@ -226,40 +314,40 @@ async function load() {
 function renderSubsidy(r) {
   // coverage bars: prorated fee vs API spend per subscription
   const subsRows = r.rows.filter(s => s.proratedFee != null);
-  const maxSpend = Math.max(...subsRows.map(s => Math.max(s.spend, s.proratedFee)), 0) || 1;
+  const maxSpend = Math.max(...subsRows.map(s => Math.max(num(s.spend), num(s.proratedFee))), 0) || 1;
   document.getElementById('covbars').innerHTML = subsRows.map(s => {
-    const feeW = (s.proratedFee / maxSpend * 100).toFixed(1);
-    const spendW = (s.spend / maxSpend * 100).toFixed(1);
+    const feeW = (num(s.proratedFee) / maxSpend * 100).toFixed(1);
+    const spendW = (num(s.spend) / maxSpend * 100).toFixed(1);
     return '<div class="cov"><span class="name">' + esc(s.agent) + ' · ' + esc(s.plan || '?') + '</span>'
       + '<div class="track"><div class="fee" style="width:' + feeW + '%"></div>'
       + '<div class="spend" style="width:' + spendW + '%"></div></div>'
-      + '<span class="val">' + (s.coverage == null ? '—' : s.coverage.toFixed(1) + 'x') + '</span></div>';
+      + '<span class="val">' + esc(fmtX(s.coverage)) + '</span></div>';
   }).join('') || '<span class="hint">no subscription plan detected for an active agent.</span>';
 
-  const cells = s => [{ v: esc(s.agent), cls: 'mono' }, esc(s.plan || '—'),
+  const cells = s => [{ v: s.agent, cls: 'mono' }, s.plan || '—',
     fmtCost(s.monthlyFee), fmtCost(s.proratedFee), fmtCost(s.spend),
     { v: fmtCost(s.net), cls: sign(s.net) },
-    s.coverage == null ? '—' : s.coverage.toFixed(1) + 'x'];
+    fmtX(s.coverage)];
   const t = r.totals;
   document.getElementById('subsout').innerHTML =
-    '<tr>' + ['agent', 'plan', '$/mo', 'fee (' + r.days + 'd)', 'API spend', 'net subsidy', 'coverage']
-      .map(h => '<th>' + h + '</th>').join('') + '</tr>'
+    '<tr>' + ['agent', 'plan', '$/mo', 'fee (' + num(r.days) + 'd)', 'API spend', 'net subsidy', 'coverage']
+      .map(h => '<th>' + esc(h) + '</th>').join('') + '</tr>'
     + r.rows.map(s => tr(cells(s))).join('')
     + tr([{ v: 'TOTAL' }, '', '', fmtCost(t.proratedFee), fmtCost(t.spend),
-        { v: fmtCost(t.net), cls: sign(t.net) }, t.coverage == null ? '—' : t.coverage.toFixed(1) + 'x'], 'total');
+        { v: fmtCost(t.net), cls: sign(t.net) }, fmtX(t.coverage)], 'total');
 
   const x = t.crossover;
   document.getElementById('crossover').innerHTML = !x ? '' :
-    '<strong>Crossover:</strong> burn ' + fmtCost(x.dailyBurn) + '/day vs '
-    + fmtCost(x.crossoverDaily) + '/day break-even (= $' + x.monthlyFee.toFixed(2) + '/mo flat fee) — '
+    '<strong>Crossover:</strong> burn ' + esc(fmtCost(x.dailyBurn)) + '/day vs '
+    + esc(fmtCost(x.crossoverDaily)) + '/day break-even (= $' + num(x.monthlyFee).toFixed(2) + '/mo flat fee) — '
     + (x.breakEvenDays == null ? 'no usage'
         : (x.verdict === 'flat'
-            ? 'flat plan wins, fees earned back in ' + x.breakEvenDays.toFixed(1) + 'd'
-            : 'metered would be cheaper (' + x.breakEvenDays.toFixed(1) + 'd to earn back one month of fees)'));
+            ? 'flat plan wins, fees earned back in ' + num(x.breakEvenDays).toFixed(1) + 'd'
+            : 'metered would be cheaper (' + num(x.breakEvenDays).toFixed(1) + 'd to earn back one month of fees)'));
 }
 
 async function loadFees() {
-  const r = await (await fetch('/api/subscriptions')).json();
+  const r = await getJson('/api/subscriptions');
   const detected = Object.values(r.plans).filter(p => p && p.plan);
   const seen = new Set();
   const fields = [];
@@ -267,7 +355,7 @@ async function loadFees() {
     const key = p.provider + '.' + p.plan;
     if (seen.has(key)) continue;
     seen.add(key);
-    const val = (r.fees[p.provider] && r.fees[p.provider][p.plan]) || 0;
+    const val = num(r.fees[p.provider] && r.fees[p.provider][p.plan]);
     fields.push('<div class="fee"><label>' + esc(p.provider) + ' / ' + esc(p.plan) + ' ($/mo)</label>'
       + '<input type="number" min="0" step="1" data-prov="' + esc(p.provider) + '" data-plan="' + esc(p.plan) + '" value="' + val + '"></div>');
   }
@@ -276,11 +364,12 @@ async function loadFees() {
 }
 
 document.getElementById('savefees').onclick = async () => {
-  const fees = {};
+  const fees = Object.create(null);
   for (const inp of document.querySelectorAll('#fees input')) {
-    (fees[inp.dataset.prov] = fees[inp.dataset.prov] || {})[inp.dataset.plan] = Number(inp.value);
+    if (!fees[inp.dataset.prov]) fees[inp.dataset.prov] = Object.create(null);
+    fees[inp.dataset.prov][inp.dataset.plan] = Number(inp.value);
   }
-  await fetch('/api/subscriptions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fees }) });
+  await postJson('/api/subscriptions', { fees });
   const msg = document.getElementById('savemsg');
   msg.textContent = 'saved'; setTimeout(() => msg.textContent = '', 1500);
   load();
@@ -290,8 +379,8 @@ document.getElementById('by').onchange = load;
 document.getElementById('sync').onclick = async () => {
   const msg = document.getElementById('syncmsg');
   msg.textContent = 'syncing…';
-  const r = await (await fetch('/api/sync', { method: 'POST' })).json();
-  msg.textContent = '+' + r.total + ' new';
+  const r = await (await postJson('/api/sync')).json();
+  msg.textContent = '+' + num(r.total) + ' new';
   load();
 };
 load();
@@ -310,18 +399,51 @@ if (POLL_MS > 0) {
 `;
 
 function createServer({ offline = false, interval = 60 } = {}) {
+    // Per-run secrets: the token authorizes mutating requests (it is only ever
+    // handed to the page we serve, and only to a loopback Host); the nonce
+    // lets the inline script run under a strict CSP.
+    const token = crypto.randomBytes(32).toString('hex');
+    const nonce = crypto.randomBytes(16).toString('base64');
     // Client poll cadence mirrors the server-side auto-sync; 0 disables both.
-    const html = PAGE.replace('__POLL_MS__', String(interval > 0 ? interval * 1000 : 0));
-    return http.createServer(async (req, res) => {
-        const url = new URL(req.url, 'http://localhost');
+    const html = PAGE
+        .replace('__POLL_MS__', String(interval > 0 ? interval * 1000 : 0))
+        .replace('__TT_TOKEN__', JSON.stringify(token))
+        .replace('<script>', '<script nonce="' + nonce + '">');
+    const csp = "default-src 'none'; script-src 'nonce-" + nonce + "'; style-src 'unsafe-inline'; "
+        + "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    let syncing = null; // one sync at a time; concurrent POSTs share it
+
+    const server = http.createServer(async (req, res) => {
         try {
+            // 1. DNS-rebinding guard: loopback Host with our port, every request.
+            if (!hostAllowed(req, server)) return json(res, 403, { error: 'forbidden host' });
+            // 2. Browsers label cross-site requests; refuse them outright.
+            const site = req.headers['sec-fetch-site'];
+            if (site && site !== 'same-origin' && site !== 'none') return json(res, 403, { error: 'cross-site request refused' });
+
+            const url = new URL(req.url, 'http://localhost');
+            const mutating = req.method !== 'GET' && req.method !== 'HEAD';
+            if (mutating) {
+                if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' });
+                // 3. Same-origin Origin AND the per-run token AND a JSON body
+                //    (a plain HTML form cannot send application/json).
+                if (req.headers.origin !== 'http://' + req.headers.host) return json(res, 403, { error: 'bad origin' });
+                if (!tokenOk(req, token)) return json(res, 403, { error: 'bad token' });
+                if (!/^application\/json\s*(;|$)/i.test(String(req.headers['content-type'] || ''))) {
+                    return json(res, 415, { error: 'content-type must be application/json' });
+                }
+            }
+
             if (req.method === 'GET' && url.pathname === '/') {
-                res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+                res.writeHead(200, { ...BASE_HEADERS, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': csp });
                 res.end(html);
                 return;
             }
             if (req.method === 'POST' && url.pathname === '/api/sync') {
-                const r = await sync({ offline });
+                const parsed = await readBody(req);
+                if (parsed.error) return bodyError(res, parsed);
+                if (!syncing) syncing = sync({ offline }).finally(() => { syncing = null; });
+                const r = await syncing;
                 json(res, 200, { added: r.added, total: r.total });
                 return;
             }
@@ -330,16 +452,23 @@ function createServer({ offline = false, interval = 60 } = {}) {
                     return json(res, 200, { fees: subs.loadConfig().fees, plans: subs.detectPlans() });
                 }
                 if (req.method === 'POST') {
-                    const body = await readBody(req);
-                    if (!body || !body.fees) return json(res, 400, { error: 'expected { fees: {...} }' });
+                    const parsed = await readBody(req);
+                    if (parsed.error) return bodyError(res, parsed);
+                    const body = parsed.body;
+                    if (!body.fees || typeof body.fees !== 'object' || Array.isArray(body.fees)) {
+                        return json(res, 400, { error: 'expected { fees: {...} }' });
+                    }
+                    if (!feesKeysSafe(body.fees)) {
+                        return json(res, 400, { error: 'invalid provider/plan name (reserved or malformed)' });
+                    }
                     return json(res, 200, { fees: subs.saveConfig(body).fees });
                 }
             }
             if (req.method === 'GET' && url.pathname === '/api/subsidy') {
                 const period = url.searchParams.get('period') || 'month';
-                const lastDays = Number(url.searchParams.get('last') || 0) || 0;
+                const lastDays = Math.min(3650, Math.max(0, Math.floor(Number(url.searchParams.get('last') || 0) || 0)));
                 if (!lastDays && !PERIODS.has(period === 'day' ? 'today' : period)) {
-                    return json(res, 404, { error: 'unknown period: ' + period });
+                    return json(res, 404, { error: 'unknown period: ' + period.slice(0, 40) });
                 }
                 return json(res, 200, subs.subsidy(period === 'day' ? 'today' : period, { lastDays }));
             }
@@ -348,15 +477,21 @@ function createServer({ offline = false, interval = 60 } = {}) {
                 const period = m[1] === 'day' ? 'today' : m[1];
                 const by = url.searchParams.get('by') || 'agent-model';
                 if (!PERIODS.has(period)) return json(res, 404, { error: 'unknown period: ' + m[1] });
-                if (!GROUPINGS.has(by)) return json(res, 400, { error: 'unknown grouping: ' + by });
+                if (!GROUPINGS.has(by)) return json(res, 400, { error: 'unknown grouping: ' + by.slice(0, 40) });
                 json(res, 200, report(period, by));
                 return;
             }
             json(res, 404, { error: 'not found' });
         } catch (err) {
-            json(res, 500, { error: err && err.message ? err.message : String(err) });
+            // Never echo internals (paths, stack) to the browser.
+            console.error('token-tracker serve: ' + (err && err.message ? err.message : String(err)));
+            if (!res.headersSent) json(res, 500, { error: 'internal error' });
+            else res.end();
         }
     });
+    server.requestTimeout = 30000;
+    server.headersTimeout = 15000;
+    return server;
 }
 
 // Sync once at startup, bind to localhost only, print the URL.

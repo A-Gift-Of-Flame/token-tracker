@@ -12,25 +12,43 @@
 
 const fs = require('fs');
 const path = require('path');
-const { ROOT } = require('../paths');
+const { ROOT, ensureDir } = require('../paths');
 
 const NAME = 'inbox';
 const INBOX = path.join(ROOT, 'inbox');
 
+// Inbox files are untrusted: only regular files (no symlinks to elsewhere), size
+// capped, and every line is guarded so a `null` / garbage / oversized line is
+// skipped instead of aborting the pass (which would leave the file in place
+// and fail the same way on every sync, forever).
+const MAX_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_LINE = 64 * 1024;
+
 function collect() {
-    fs.mkdirSync(INBOX, { recursive: true });
+    ensureDir(INBOX);
     const records = [];
     let files;
     try { files = fs.readdirSync(INBOX); } catch { return records; }
     for (const f of files) {
         if (!f.endsWith('.jsonl') && !f.endsWith('.json')) continue;
         const file = path.join(INBOX, f);
+        let st;
+        try { st = fs.lstatSync(file); } catch { continue; }
+        if (!st.isFile()) continue;
+        if (st.size > MAX_FILE_BYTES) {
+            console.error('token-tracker: inbox file ' + f + ' is too large, skipped');
+            try { fs.renameSync(file, file + '.rejected'); } catch { /* ignore */ }
+            continue;
+        }
         const fallbackAgent = f.replace(/\.(jsonl|json)$/, '');
         let n = 0;
-        for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-            if (!line.trim()) continue;
+        let text;
+        try { text = fs.readFileSync(file, 'utf8'); } catch { continue; }
+        for (const line of text.split('\n')) {
+            if (!line.trim() || line.length > MAX_LINE) continue;
             let e;
             try { e = JSON.parse(line); } catch { continue; }
+            if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
             n++;
             const ts = e.ts || new Date().toISOString();
             records.push({
@@ -45,7 +63,7 @@ function collect() {
                 cacheWrite: e.cacheWrite || 0,
             });
         }
-        fs.renameSync(file, file + '.imported');
+        try { fs.renameSync(file, file + '.imported'); } catch { /* ignore */ }
     }
     return records;
 }

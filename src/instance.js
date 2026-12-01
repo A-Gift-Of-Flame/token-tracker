@@ -9,15 +9,15 @@
 
 const fs = require('fs');
 const path = require('path');
-const { ROOT } = require('./paths');
+const { ROOT, ensureRoot } = require('./paths');
 
 function instanceFile(name) {
     return path.join(ROOT, name + '.pid');
 }
 
 function claimInstance(name, pid = process.pid) {
-    fs.mkdirSync(ROOT, { recursive: true });
-    fs.writeFileSync(instanceFile(name), String(pid));
+    ensureRoot();
+    fs.writeFileSync(instanceFile(name), String(pid), { mode: 0o600 });
 }
 
 function ownsInstance(name, pid = process.pid) {

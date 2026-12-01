@@ -10,10 +10,19 @@
 #   4. installs the always-on Scheduled Task so usage syncs forever
 #
 # Re-running is safe. Dev-only: set $env:TT_ENDPOINT to use a throwaway server.
+#
+# Pinning: the checkout is pinned. Set $env:TT_REF = '<tag|commit|branch>' to
+# choose; by default the latest release tag (v*) is used, and only when the repo
+# has no tags does it fall back to the repository HEAD, with a warning.
 
 $ErrorActionPreference = 'Stop'
+$RepoUrl = if ($env:TT_REPO_URL) { $env:TT_REPO_URL } else { 'https://github.com/A-Gift-Of-Flame/token-tracker.git' }
 function Say  ($m) { Write-Host "==> $m" -ForegroundColor Cyan }
 function Warn ($m) { Write-Host "warn: $m" -ForegroundColor Yellow }
+
+# Everything runs inside Install-TokenTracker, called on the LAST line, so a
+# download cut short during `irm | iex` cannot run half of the installer.
+function Install-TokenTracker {
 
 # --- 1. Node ---------------------------------------------------------------
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
@@ -31,14 +40,38 @@ if ($scriptDir -and (Test-Path (Join-Path $scriptDir 'bin/tt.js'))) {
   $src = $scriptDir
 } else {
   $src = Join-Path $env:LOCALAPPDATA 'token-tracker\repo'
-  Say "Fetching token-tracker into $src"
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { throw "git not found and not running from a clone." }
-  if (Test-Path (Join-Path $src '.git')) {
-    git -C $src pull --ff-only --quiet
+
+  # Which revision? TT_REF wins; else the highest v* release tag; else HEAD (warned).
+  $ref = $env:TT_REF
+  if ($ref) {
+    if ($ref -notmatch '^[A-Za-z0-9._/][A-Za-z0-9._/-]*$' -or $ref.Contains('..')) {
+      throw "TT_REF '$ref' is not a valid tag, branch or commit."
+    }
   } else {
-    New-Item -ItemType Directory -Force -Path (Split-Path $src) | Out-Null
-    git clone --depth 1 https://github.com/A-Gift-Of-Flame/token-tracker.git $src --quiet
+    $tags = @(git ls-remote --tags --refs $RepoUrl 'v*' 2>$null |
+      ForEach-Object { ($_ -split "`t")[1] -replace '^refs/tags/', '' } |
+      Where-Object { $_ -match '^v\d+\.\d+(\.\d+)*$' })
+    if ($tags.Count -gt 0) {
+      $ref = ($tags | Sort-Object { [version]($_ -replace '^v', '') } | Select-Object -Last 1)
+      Say "Pinning to latest release tag $ref (override with `$env:TT_REF)"
+    } else {
+      $ref = 'HEAD'
+      Warn "no release tags found; installing the repository HEAD, which is NOT pinned. Set `$env:TT_REF to pin."
+    }
   }
+
+  Say "Fetching token-tracker ($ref) into $src"
+  if (-not (Test-Path (Join-Path $src '.git'))) {
+    New-Item -ItemType Directory -Force -Path $src | Out-Null
+    git -C $src init --quiet
+    git -C $src remote add origin $RepoUrl
+  }
+  git -C $src fetch --depth 1 --quiet origin $ref
+  if ($LASTEXITCODE -ne 0) { throw "could not fetch '$ref' from $RepoUrl" }
+  git -C $src checkout --detach --quiet FETCH_HEAD
+  if ($LASTEXITCODE -ne 0) { throw "could not check out '$ref' in $src (local changes? remove it and re-run)" }
+  Say "Checked out $(git -C $src rev-parse --short HEAD)"
 }
 
 # --- 2. PATH ---------------------------------------------------------------
@@ -78,3 +111,6 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 Say "Done. Usage now syncs to tt.agiftofflame.com automatically, forever. Nothing else to run."
+}
+
+Install-TokenTracker

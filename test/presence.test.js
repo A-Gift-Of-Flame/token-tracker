@@ -54,6 +54,7 @@ test('DiscordIPC gates SET_ACTIVITY until READY', async () => {
     const ipc = new DiscordIPC('client-1', {
         paths: ['discord-ipc-0'],
         existsSync: () => true,
+        verifySocket: () => true, // fake socket path: ownership is covered in presence-security.test.js
         createConnection: () => {
             process.nextTick(() => socket.emit('connect'));
             return socket;

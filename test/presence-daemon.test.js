@@ -131,6 +131,7 @@ test('single-instance guard refuses same-version daemon and replaces old-version
     await launchPresenceDaemon({ session_id: 's1' }, {
         paths: samePaths,
         claudePid: 111,
+        procCommand: () => ['node', '/x/bin/tt.js', 'presence', 'daemon'],
         kill: (pid, sig) => {
             if (sig === 0 && pid === 111) return true;
             throw new Error('unexpected kill');
@@ -151,6 +152,7 @@ test('single-instance guard refuses same-version daemon and replaces old-version
     await launchPresenceDaemon({ session_id: 's2' }, {
         paths: oldPaths,
         claudePid: 222,
+        procCommand: () => ['node', '/x/bin/tt.js', 'presence', 'daemon'],
         kill: (pid, sig) => {
             if (sig === 0) {
                 if (alive) return true;

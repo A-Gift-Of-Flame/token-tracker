@@ -30,6 +30,7 @@ const SERVICES = {
         taskName: 'token-tracker-watch',
         instance: 'watch',
         desc: 'token-tracker continuous sync+push',
+        privateTmp: true,
         args: (interval) => ['watch', '--interval', String(interval)],
     },
     presence: {
@@ -56,6 +57,71 @@ function uninstallSpecs(opts = {}) {
 
 function argsFor(spec, interval) {
     return typeof spec.args === 'function' ? spec.args(interval) : spec.args;
+}
+
+// ---------- quoting ----------
+//
+// Paths and the data-dir override are user-controlled and may contain spaces,
+// quotes, % or $. Each target format has its own rules; none of them may be
+// fed raw text. Newlines and other control characters cannot be represented
+// safely in any of the three formats, so they are rejected outright.
+
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+function rejectControl(value, what) {
+    if (CONTROL_CHARS.test(String(value))) {
+        throw new Error(what + ' contains a newline or control character; refusing to write it into a service definition');
+    }
+    return String(value);
+}
+
+// systemd.syntax(7) / systemd.service(5) "Command lines": words are split on
+// whitespace; double quotes group a word and process C-style escapes (so \ and
+// \" need escaping); `%` starts a specifier (literal is %%); `$` starts an
+// environment substitution in ExecStart (literal is $$). Plain words stay bare
+// for readability.
+//
+// The executable (first word) is special: systemd does no `$` substitution on
+// it, so `$` stays literal there, and it refuses quotes and backslashes in the
+// path altogether ("Executable path contains special characters") — better to
+// fail the install with a clear message than to write a unit that never starts.
+function systemdWord(arg, what = 'argument', { executable = false } = {}) {
+    const raw = rejectControl(arg, what);
+    if (executable && /["'\\]/.test(raw)) {
+        throw new Error(what + ' contains a quote or backslash, which systemd cannot run as an executable path: ' + raw);
+    }
+    let text = raw.replace(/%/g, '%%');
+    if (!executable) text = text.replace(/\$/g, '$$$$');
+    if (/^[A-Za-z0-9_@+=:,./%$-]+$/.test(text)) return text;
+    return '"' + text.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+// Environment=: the whole assignment is one (quoted if needed) word. `%`
+// specifiers are expanded here too; `$` is NOT substituted in Environment=.
+function systemdEnvLine(key, value) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error('invalid environment variable name: ' + key);
+    const raw = rejectControl(value, 'environment value for ' + key);
+    const text = key + '=' + raw.replace(/%/g, '%%');
+    if (/^[A-Za-z0-9_@+=:,./%-]+$/.test(text)) return 'Environment=' + text;
+    return 'Environment="' + text.replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+}
+
+// Windows command-line quoting (CommandLineToArgvW rules): quote when the
+// argument is empty or has whitespace/quotes; backslashes that precede a quote
+// (or the closing quote) are doubled, embedded quotes are backslash-escaped.
+function winQuote(arg, { always = false } = {}) {
+    const raw = rejectControl(arg, 'argument');
+    if (!always && raw !== '' && !/[\s"]/.test(raw)) return raw;
+    let out = '"';
+    let backslashes = 0;
+    for (const ch of raw) {
+        if (ch === '\\') { backslashes++; continue; }
+        if (ch === '"') { out += '\\'.repeat(backslashes * 2 + 1) + '"'; backslashes = 0; continue; }
+        out += '\\'.repeat(backslashes) + ch;
+        backslashes = 0;
+    }
+    return out + '\\'.repeat(backslashes * 2) + '"';
 }
 
 function ttEnv() {
@@ -86,28 +152,39 @@ function systemdUnitPath(spec) {
     return path.join(SYSTEMD_DIR, spec.label + '.service');
 }
 
-function systemdUnitText(spec, interval) {
-    const env = ttEnv();
-    const envLines = Object.entries(env).map(([k, v]) => 'Environment=' + k + '=' + v).join('\n');
+// opts (tests): { node, ttJs, env } override the running binary / data dir.
+function systemdUnitText(spec, interval, opts = {}) {
+    const node = opts.node || NODE;
+    const ttJs = opts.ttJs || TT_JS;
+    const env = opts.env || ttEnv();
+    const envLines = Object.entries(env).map(([k, v]) => systemdEnvLine(k, v));
+    const execStart = [node, ttJs, ...argsFor(spec, interval)]
+        .map((a, i) => systemdWord(a, i === 0 ? 'node path' : 'argument', { executable: i === 0 })).join(' ');
     return [
         '[Unit]',
-        'Description=' + spec.desc,
+        'Description=' + rejectControl(spec.desc, 'description'),
         'After=network-online.target',
         'Wants=network-online.target',
         '',
         '[Service]',
         'Type=simple',
-        'ExecStart=' + NODE + ' ' + TT_JS + ' ' + argsFor(spec, interval).join(' '),
-        envLines,
+        'ExecStart=' + execStart,
+        ...envLines,
         // Presence exits non-zero when Discord is not up yet; Restart=always
         // retries it until Discord is available.
         'Restart=always',
         'RestartSec=10',
+        // Basic sandboxing that cannot affect what these services do: they only
+        // read agent transcripts and write under the user's own data dir.
+        // PrivateTmp is left off the presence unit because the Discord IPC
+        // socket can live in /tmp (non-XDG fallback), which it must be able to see.
+        'NoNewPrivileges=yes',
+        ...(spec.privateTmp ? ['PrivateTmp=yes'] : []),
         '',
         '[Install]',
         'WantedBy=default.target',
         '',
-    ].filter((l) => l !== '').join('\n') + '\n';
+    ].join('\n') + '\n';
 }
 
 function installSystemd(spec, interval) {
@@ -149,21 +226,27 @@ function plistPath(spec) {
     return path.join(PLIST_DIR, spec.launchdLabel + '.plist');
 }
 
-function plistText(spec, interval) {
-    const env = ttEnv();
+// Every value is XML-escaped (a path or data dir with & < > " ' must not
+// break out of its <string>) and control characters are rejected.
+// opts (tests): { node, ttJs, env }.
+function plistText(spec, interval, opts = {}) {
+    const node = opts.node || NODE;
+    const ttJs = opts.ttJs || TT_JS;
+    const env = opts.env || ttEnv();
+    const x = (v) => xmlEscape(rejectControl(v, 'plist value'));
     const envDict = Object.keys(env).length
         ? '  <key>EnvironmentVariables</key>\n  <dict>\n'
-          + Object.entries(env).map(([k, v]) => '    <key>' + k + '</key><string>' + v + '</string>').join('\n')
+          + Object.entries(env).map(([k, v]) => '    <key>' + x(k) + '</key><string>' + x(v) + '</string>').join('\n')
           + '\n  </dict>\n'
         : '';
     return '<?xml version="1.0" encoding="UTF-8"?>\n'
         + '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         + '<plist version="1.0">\n<dict>\n'
-        + '  <key>Label</key><string>' + spec.launchdLabel + '</string>\n'
+        + '  <key>Label</key><string>' + x(spec.launchdLabel) + '</string>\n'
         + '  <key>ProgramArguments</key>\n  <array>\n'
-        + '    <string>' + NODE + '</string>\n'
-        + '    <string>' + TT_JS + '</string>\n'
-        + argsFor(spec, interval).map((arg) => '    <string>' + arg + '</string>').join('\n') + '\n'
+        + '    <string>' + x(node) + '</string>\n'
+        + '    <string>' + x(ttJs) + '</string>\n'
+        + argsFor(spec, interval).map((arg) => '    <string>' + x(arg) + '</string>').join('\n') + '\n'
         + '  </array>\n'
         + envDict
         + '  <key>RunAtLoad</key><true/>\n'
@@ -206,7 +289,8 @@ function statusLaunchd(spec) {
 // ---------- Windows: Scheduled Task ----------
 
 function xmlEscape(s) {
-    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
 }
 
 function windowsUser() {
@@ -221,8 +305,34 @@ function windowsUser() {
 //   - refuses to start on battery and stops when unplugged (laptops);
 //   - opens a visible node console window, which closing kills the loop.
 // conhost --headless runs node with no window.
-function schtasksXml(spec, interval, user = windowsUser()) {
-    const args = '--headless "' + NODE + '" "' + TT_JS + '" ' + argsFor(spec, interval).join(' ');
+function schtasksXml(spec, interval, user = windowsUser(), opts = {}) {
+    const node = opts.node || NODE;
+    const ttJs = opts.ttJs || TT_JS;
+    // conhost.exe re-parses this as a Windows command line: quote node and
+    // tt.js always (paths with spaces), every other argument when needed.
+    const env = opts.env || ttEnv();
+    const envEntries = Object.entries(env);
+    let args = winQuote(node, { always: true }) + ' ' + winQuote(ttJs, { always: true })
+        + ' ' + argsFor(spec, interval).map((a) => winQuote(a)).join(' ');
+    if (envEntries.length) {
+        // Task Scheduler has no environment element (systemd Environment= /
+        // launchd EnvironmentVariables equivalent), so when a data-dir override
+        // is set run the loop through `cmd /d /s /c "set "K=V"&& node tt.js ..."`.
+        // cmd expands %VAR% even inside quotes and cannot escape a quote, so
+        // those characters are rejected rather than mis-quoted.
+        const cmdSafe = (v, what) => {
+            const text = rejectControl(v, what);
+            if (/[%"]/.test(text)) throw new Error(what + ' contains a character (% or ") that cannot be passed through cmd.exe safely: ' + text);
+            return text;
+        };
+        const sets = envEntries.map(([k, v]) => {
+            if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) throw new Error('invalid environment variable name: ' + k);
+            return 'set "' + k + '=' + cmdSafe(v, 'environment value') + '"&& ';
+        }).join('');
+        [node, ttJs, ...argsFor(spec, interval)].forEach((a) => cmdSafe(a, 'task argument'));
+        args = 'cmd.exe /d /s /c "' + sets + args + '"';
+    }
+    args = '--headless ' + args;
     return '<?xml version="1.0" encoding="UTF-16"?>\n'
         + '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
         + '  <RegistrationInfo><Description>' + xmlEscape(spec.desc) + '</Description></RegistrationInfo>\n'
@@ -315,7 +425,10 @@ function platformStatus(spec) {
 
 function install(opts = {}) {
     const interval = Number(opts.interval) > 0 ? Number(opts.interval) : 60;
-    const results = serviceSpecs(opts).map((spec) => platformInstall(spec, interval));
+    const results = serviceSpecs(opts).map((spec) => {
+        // Unrepresentable paths/values (newlines, ...) are refused, not mangled.
+        try { return platformInstall(spec, interval); } catch (err) { return { ok: false, message: 'install failed: ' + (err && err.message ? err.message : err) }; }
+    });
     return {
         ok: results.every((r) => r.ok),
         message: results.map((r) => r.message).join('\n'),
@@ -345,6 +458,10 @@ module.exports = {
     schtasksArgs,
     schtasksXml,
     status,
+    systemdWord,
+    systemdEnvLine,
+    winQuote,
+    xmlEscape,
     systemdUnitText,
     uninstall,
 };

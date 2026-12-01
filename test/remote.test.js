@@ -51,6 +51,9 @@ async function serveIngest() {
                 res.writeHead(400).end('bad json');
                 return;
             }
+            // Accept both wire formats: v2 envelope {v,device,accounts,records}
+            // and the legacy bare array. Assertions below look at the records.
+            if (!Array.isArray(records)) records = records && Array.isArray(records.records) ? records.records : [];
             requests.push(records);
             let added = 0;
             let duplicate = 0;
@@ -355,7 +358,7 @@ test('loginWithGithubDevice polls server and saves minted device token', async (
         {
             status: 200,
             assert(options, body) {
-                assert.equal(options.hostname, 'tt.example.test');
+                assert.equal(options.hostname, 'tt.localhost');
                 assert.equal(options.path, '/api/auth/github/device/start');
                 assert.equal(body, '{}');
             },
@@ -386,8 +389,8 @@ test('loginWithGithubDevice polls server and saves minted device token', async (
         },
     ]);
     const logs = [];
-    // Trailing slash exercises the endpoint() strip; hostname stays tt.example.test.
-    process.env.TT_ENDPOINT = 'http://tt.example.test/';
+    // Trailing slash exercises the endpoint() strip; hostname stays tt.localhost.
+    process.env.TT_ENDPOINT = 'http://tt.localhost/';
     try {
         const result = await remote.loginWithGithubDevice({
             autoPush: true,
@@ -396,7 +399,7 @@ test('loginWithGithubDevice polls server and saves minted device token', async (
             log: (m) => logs.push(m),
         });
         assert.equal(result.token, '42.' + 'a'.repeat(64));
-        assert.equal(result.endpoint, 'http://tt.example.test');
+        assert.equal(result.endpoint, 'http://tt.localhost');
 
         const saved = remote.loadRemote();
         assert.equal(saved.token, '42.' + 'a'.repeat(64));
@@ -426,7 +429,7 @@ test('loginWithGithubDevice denied response does not save remote config', async 
         },
         { status: 403, body: { status: 'denied', error: 'GitHub device flow denied' } },
     ]);
-    process.env.TT_ENDPOINT = 'http://tt.example.test';
+    process.env.TT_ENDPOINT = 'http://tt.localhost';
     try {
         await assert.rejects(
             remote.loginWithGithubDevice({

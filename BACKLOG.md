@@ -40,6 +40,27 @@ pid dies. Discord IPC is hand-rolled `node:net` (zero-dep).
   hooks), per ADR 0002 §6 — presence must not depend on it for a "live" claim. Low
   token overhead by design. Client-side.
 
+- [BL-153] Orgs / multi-subscription / per-device (client half) — `tt enroll <code>`,
+  stable `device.json` id, subscription-account detection (`accountKey` = sha256
+  prefix, masked email) attached to Claude/Codex records, Claude `session` /
+  `sidechain` / `tools` (names only), v2 push envelope `{v,device,accounts,records}`
+  with one-time legacy bare-array fallback (re-probed daily), and
+  `tt attribution install|uninstall|status` + `tt hook session-start` for shared
+  hosts (`$TT_MEMBER` -> `memberHint`). Remaining: session ids for Gemini/OpenCode
+  collectors; Claude transcript/credential lookup under `CLAUDE_CONFIG_DIR` (only
+  account detection honours it today); decide whether `tt enroll` should re-push
+  history already uploaded under a previous personal login. Client-side; server
+  half lives in the private repo.
+  Hardened 2026-12-01 (review items 15-18): settings.json safety, hook exit/timeout,
+  per-file tool counts, strict legacy-fallback signal, per-batch accounts, enroll
+  needs `--force` + `tt remote restore`, 0600/0700 at creation, https-only
+  `TT_ENDPOINT`, escape stripping, code-point masking, `tt login -`.
+  Deferred: local ledger (`tt today`) still waits out the 30 s holdback because
+  holdback lives in the collector, upstream of the store (documented; presence is
+  unaffected); data/*.jsonl month files
+  still rely on the 0700 directory rather than 0600 files; no Windows ACL tightening
+  beyond the profile default.
+
 - [BL-152] `tt serve` dashboard — event/ingest-driven update instead of a fixed
   timer poll. Today `src/server.js` injects `POLL_MS` and the page runs
   `setInterval(() => { if (!document.hidden) { load(); loadFees(); } }, POLL_MS)`

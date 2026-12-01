@@ -37,6 +37,9 @@ test('claude-code collector ingests transcript usage with project', () => {
         }),
     ];
     fs.writeFileSync(path.join(dir, 'session.jsonl'), lines.join('\n') + '\n');
+    // Settled file (the trailing requestId group of a fresh file is held back).
+    const old = new Date(Date.now() - 120000);
+    fs.utimesSync(path.join(dir, 'session.jsonl'), old, old);
 
     const cc = require('../src/collectors/claude-code');
     const recs = cc.collect({});

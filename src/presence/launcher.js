@@ -2,7 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const { daemonPaths } = require('./daemon-paths');
 const { readStdinJson } = require('./session-end');
 
@@ -57,6 +57,56 @@ function readLock(paths, opts = {}) {
     } catch { return null; }
 }
 
+// --- stale-pid safety ---------------------------------------------------------
+//
+// daemon.lock names a pid. The pid may have exited and been reused by an
+// unrelated process, so before signalling (or trusting) it, check that the
+// process really is our presence daemon. Per platform:
+//   linux   /proc/<pid>/cmdline
+//   macOS   ps -o command= -p <pid>
+//   windows PowerShell Get-CimInstance Win32_Process (wmic is removed on
+//           current Windows 11); if it cannot be queried we do NOT kill.
+
+// Command line of a process as an args array, or null when it cannot be read.
+function readProcessCommand(pid, opts = {}) {
+    const platform = opts.platform || process.platform;
+    const fsObj = opts.fs || fs;
+    const run = opts.execFileSync || execFileSync;
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    try {
+        if (platform === 'linux') {
+            const raw = readProcText(pid, 'cmdline', fsObj);
+            return raw.split('\0').filter(Boolean);
+        }
+        if (platform === 'darwin') {
+            const out = run('ps', ['-o', 'command=', '-p', String(pid)], { encoding: 'utf8', timeout: 3000 });
+            const text = String(out).trim();
+            return text ? text.split(/\s+/) : null;
+        }
+        if (platform === 'win32') {
+            const script = "(Get-CimInstance Win32_Process -Filter 'ProcessId=" + pid + "').CommandLine";
+            const out = run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+                { encoding: 'utf8', timeout: 8000, windowsHide: true });
+            const text = String(out).trim();
+            return text ? text.split(/\s+/).map((a) => a.replace(/^"|"$/g, '')) : null;
+        }
+    } catch { /* unreadable: unknown */ }
+    return null;
+}
+
+// 'ours' | 'foreign' | 'unknown' (could not be determined: callers must not kill).
+function classifyDaemonPid(pid, lock, opts = {}) {
+    const read = opts.procCommand || ((p) => readProcessCommand(p, opts));
+    let args;
+    try { args = read(pid); } catch { args = null; }
+    if (!Array.isArray(args) || !args.length) return 'unknown';
+    const i = args.indexOf('presence');
+    const daemonArgs = i !== -1 && args[i + 1] === 'daemon';
+    const ttBin = args.some((a) => /(^|[\\/])tt(\.js|\.cmd)?$/i.test(a))
+        || (lock && lock.script && args.includes(lock.script));
+    return daemonArgs && ttBin ? 'ours' : 'foreign';
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitGone(pid, ms, opts = {}) {
@@ -74,16 +124,26 @@ async function replaceOldDaemon(paths, opts = {}) {
     const script = opts.daemonScript || daemonScriptPath();
     const lock = readLock(paths, opts);
     if (!lock) return { action: 'none' };
+    let killed = false;
     if (alive(lock.pid, opts)) {
-        if (lock.script === script) return { action: 'already-running', pid: lock.pid };
-        try { kill(lock.pid, 'SIGTERM'); } catch { /* process may have exited */ }
-        if (!(await waitGone(lock.pid, opts.termWaitMs || 2000, opts))) {
-            try { kill(lock.pid, 'SIGKILL'); } catch { /* best effort */ }
-            await waitGone(lock.pid, opts.killWaitMs || 500, opts);
+        const who = classifyDaemonPid(lock.pid, lock, opts);
+        if (who === 'ours' || who === 'unknown') {
+            // Same version and (probably) running: keep it. 'unknown' errs on the
+            // side of not touching a process we cannot identify.
+            if (lock.script === script) return { action: 'already-running', pid: lock.pid };
         }
+        if (who === 'ours') {
+            try { kill(lock.pid, 'SIGTERM'); killed = true; } catch { /* process may have exited */ }
+            if (!(await waitGone(lock.pid, opts.termWaitMs || 2000, opts))) {
+                try { kill(lock.pid, 'SIGKILL'); } catch { /* best effort */ }
+                await waitGone(lock.pid, opts.killWaitMs || 500, opts);
+            }
+        }
+        // 'foreign' (pid reused by something else) or 'unknown': never signal it;
+        // the lock is stale or unverifiable, so just replace the lock file.
     }
     try { fsObj.unlinkSync(paths.LOCK); } catch { /* stale lock already gone */ }
-    return { action: 'replaced', pid: lock.pid };
+    return { action: 'replaced', pid: lock.pid, killed };
 }
 
 async function launchPresenceDaemon(payload = {}, opts = {}) {
@@ -139,7 +199,9 @@ module.exports = {
     daemonScriptPath,
     findClaudePid,
     launchPresenceDaemon,
+    classifyDaemonPid,
     readLock,
+    readProcessCommand,
     replaceOldDaemon,
     runLauncher,
     waitGone,

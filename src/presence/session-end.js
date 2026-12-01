@@ -13,20 +13,53 @@ function writeSessionEndMarker(payload = {}, opts = {}) {
     }));
 }
 
-function readStdinJson(stdin, timeoutMs = 800) {
+// Read one JSON object from a hook's stdin. Always resolves (never rejects):
+// `{}` on timeout, oversize input, parse error or stream error. The timeout is
+// a HARD bound even if the writer keeps the pipe open, and input beyond
+// `maxBytes` is discarded rather than buffered.
+function readStdinJson(stdin, timeoutMs = 800, maxBytes = 256 * 1024) {
     return new Promise((resolve) => {
-        let raw = '';
+        const chunks = [];
+        let size = 0;
         let done = false;
-        const finish = () => {
+        let timer = null;
+        const finish = (ok = true) => {
             if (done) return;
             done = true;
+            if (timer) clearTimeout(timer);
+            try {
+                stdin.removeListener('data', onData);
+                stdin.removeListener('end', onEnd);
+                stdin.removeListener('error', onError);
+                if (typeof stdin.pause === 'function') stdin.pause();
+            } catch { /* ignore */ }
             let obj = {};
-            try { obj = raw ? JSON.parse(raw) : {}; } catch { obj = {}; }
-            resolve(obj);
+            if (ok) {
+                try {
+                    const raw = Buffer.concat(chunks).toString('utf8');
+                    obj = raw ? JSON.parse(raw) : {};
+                } catch { obj = {}; }
+            }
+            resolve(obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {});
         };
-        stdin.on('data', (d) => { raw += d; });
-        stdin.on('end', finish);
-        setTimeout(finish, timeoutMs).unref?.();
+        const onData = (d) => {
+            const buf = Buffer.isBuffer(d) ? d : Buffer.from(String(d));
+            size += buf.length;
+            if (size > maxBytes) return finish(false);
+            chunks.push(buf);
+            // A hook payload is one JSON object: as soon as it is complete there
+            // is no reason to wait for EOF (the parent may never close the pipe).
+            try {
+                const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                if (parsed && typeof parsed === 'object') finish(true);
+            } catch { /* incomplete: keep reading until timeout/end */ }
+        };
+        const onEnd = () => finish(true);
+        const onError = () => finish(false);
+        stdin.on('data', onData);
+        stdin.on('end', onEnd);
+        stdin.on('error', onError);
+        timer = setTimeout(() => finish(true), timeoutMs); // cleared in finish()
     });
 }
 

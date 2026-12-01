@@ -13,6 +13,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { forEachLine } = require('./tail');
+
 const NAME = 'gemini-cli';
 
 function sessionFiles(geminiRoot) {
@@ -38,14 +40,15 @@ function parseLine(line) {
     if (!line.includes('"gemini"')) return null;
     let e;
     try { e = JSON.parse(line); } catch { return null; }
-    if (e.type !== 'gemini' || !e.tokens || !e.id) return null;
+    if (!e || typeof e !== 'object' || e.type !== 'gemini' || !e.tokens || typeof e.tokens !== 'object') return null;
+    if (!(typeof e.id === 'string' || typeof e.id === 'number') || e.id === '') return null;
     const t = e.tokens;
     if (!(t.input || t.output || t.cached || t.thoughts || t.tool)) return null;
     return {
         id: NAME + ':' + e.id,
         ts: e.timestamp,
         agent: NAME,
-        model: e.model || 'unknown',
+        model: typeof e.model === 'string' && e.model ? e.model : 'unknown',
         provider: 'gemini',
         input: (t.input || 0) + (t.tool || 0),
         output: (t.output || 0) + (t.thoughts || 0),
@@ -65,24 +68,19 @@ function collect(state, geminiRoot) {
         let offset = st[file] || 0;
         if (offset > size) offset = 0; // file rewritten — rescan
         if (offset === size) continue;
-        let text;
+        let res;
         try {
-            const fd = fs.openSync(file, 'r');
-            const buf = Buffer.alloc(size - offset);
-            fs.readSync(fd, buf, 0, buf.length, offset);
-            fs.closeSync(fd);
-            text = buf.toString('utf8');
+            // Bounded, chunked read (see tail.js); a bad line is skipped, never fatal.
+            res = forEachLine(file, offset, size, (line) => {
+                let rec = null;
+                try { rec = parseLine(line); } catch { /* skip bad line */ }
+                if (rec) {
+                    rec.project = project;
+                    records.push(rec);
+                }
+            });
         } catch { continue; }
-        const lastNl = text.lastIndexOf('\n');
-        if (lastNl === -1) continue;
-        st[file] = offset + Buffer.byteLength(text.slice(0, lastNl + 1), 'utf8');
-        for (const line of text.slice(0, lastNl).split('\n')) {
-            const rec = parseLine(line);
-            if (rec) {
-                rec.project = project;
-                records.push(rec);
-            }
-        }
+        st[file] = res.offset;
     }
     return records;
 }

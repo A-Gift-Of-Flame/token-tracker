@@ -8,17 +8,27 @@
 //   + optional cacheWrite1h: the 1h-TTL portion of cacheWrite (priced at 2x
 //     input vs 1.25x for 5m writes). Records without it are all-5m — older
 //     records stay valid as-is, no migration.
+//   + optional org fields (all optional, older records stay valid): session
+//     (provider session id), sidechain (true for subagent turns), tools
+//     ({name: count}, max 32 names, names only), account (accountKey, 16 hex),
+//     memberHint (shared-host handle from `tt attribution`).
 // `id` is unique per record and is the dedup key across syncs.
 
 const fs = require('fs');
 const path = require('path');
-const { DATA_DIR, STATE_FILE, ensureDirs, readJson, writeJson } = require('./paths');
+const { DATA_DIR, STATE_FILE, ensureDirs, readJson, writeJson, writeFileAtomic, appendPrivate } = require('./paths');
+const { validateRecord } = require('./validate');
+
+const MONTH_KEY_RE = /^\d{4}-\d{2}$/;
 
 function monthKey(ts) {
-    return ts.slice(0, 7); // "YYYY-MM" from ISO timestamp
+    return ts.slice(0, 7); // "YYYY-MM" from a VALIDATED ISO timestamp
 }
 
+// The month file name is derived only from a validated date: refuse anything
+// else so a hostile key can never address a path outside the data dir.
 function monthFile(key) {
+    if (typeof key !== 'string' || !MONTH_KEY_RE.test(key)) throw new Error('invalid month key');
     return path.join(DATA_DIR, key + '.jsonl');
 }
 
@@ -43,17 +53,26 @@ function loadIds() {
     return ids;
 }
 
+// Append records to their month files. Every record is validated first (see
+// validate.js); invalid ones are dropped, never thrown on. Returns
+// { written, dropped }.
 function append(records) {
     ensureDirs();
     const byMonth = new Map();
-    for (const r of records) {
+    let written = 0;
+    let dropped = 0;
+    for (const raw of records) {
+        const r = validateRecord(raw);
+        if (!r) { dropped++; continue; }
         const key = monthKey(r.ts);
         if (!byMonth.has(key)) byMonth.set(key, []);
         byMonth.get(key).push(JSON.stringify(r));
+        written++;
     }
     for (const [key, lines] of byMonth) {
-        fs.appendFileSync(monthFile(key), lines.join('\n') + '\n');
+        appendPrivate(monthFile(key), lines.join('\n') + '\n');
     }
+    return { written, dropped };
 }
 
 // Load records whose timestamp falls in [fromIso, toIso). Pass null for open ends.
@@ -67,6 +86,10 @@ function loadRange(fromIso, toIso) {
             if (!line) continue;
             let r;
             try { r = JSON.parse(line); } catch { continue; }
+            // Stored lines are untrusted too (hand-edited files, older
+            // versions): reports only ever see validated, normalized records.
+            r = validateRecord(r);
+            if (!r) continue;
             if (fromIso && r.ts < fromIso) continue;
             if (toIso && r.ts >= toIso) continue;
             out.push(r);
@@ -118,9 +141,7 @@ function readRecords(file) {
 // Used by reprice — append-only is relaxed here since ids/timestamps are
 // preserved and only the derived cost changes.
 function writeRecords(file, records) {
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
-    fs.renameSync(tmp, file);
+    writeFileAtomic(file, records.map((r) => JSON.stringify(r)).join('\n') + '\n');
 }
 
 function loadState() {
@@ -131,4 +152,4 @@ function saveState(state) {
     writeJson(STATE_FILE, state);
 }
 
-module.exports = { append, loadRange, loadUnpushed, loadIds, loadState, saveState, listMonthFiles, readRecords, writeRecords };
+module.exports = { append, monthFile, loadRange, loadUnpushed, loadIds, loadState, saveState, listMonthFiles, readRecords, writeRecords };

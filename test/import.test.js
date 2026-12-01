@@ -90,3 +90,33 @@ test('ledger export → import round-trips losslessly', () => {
     assert.equal(r.duplicate, recs.length);
     assert.ok(out.length > 0);
 });
+
+test('priced models are recomputed locally; unpriced keep the imported (bounded) cost', () => {
+    const { costFor } = require('../src/pricing');
+    const rec = { input: 1000, output: 500, cacheRead: 0, cacheWrite: 0 };
+    const expected = costFor({}, 'claude-opus-4-8', undefined, rec).cost;
+    assert.ok(expected > 0 && expected < 1, 'sanity: builtin price is small');
+    const f = writeLedger('reprice.jsonl', [
+        { id: 'p1', ts: '2026-06-05T00:00:00Z', agent: 'claude-code', model: 'claude-opus-4-8', ...rec, cost: 999999, priced: false },
+        { id: 'p2', ts: '2026-06-05T00:00:01Z', agent: 'x', model: 'zzz-unpriced-model', input: 1, output: 1, cost: 3.5 },
+        { id: 'p3', ts: '2026-06-05T00:00:02Z', agent: 'x', model: 'zzz-unpriced-model', input: 1, output: 1, cost: 1e12 }, // out of bounds -> invalid
+    ]);
+    const r = importLedger([f]);
+    assert.equal(r.added, 2);
+    assert.equal(r.invalid, 1);
+    const byId = Object.fromEntries(r.records.map((x) => [x.id, x]));
+    assert.equal(byId.p1.cost, expected, 'priced model: imported cost ignored');
+    assert.equal(byId.p1.priced, true);
+    assert.equal(byId.p2.cost, 3.5, 'unpriced model keeps imported cost');
+    const stored = store.loadRange(null, null).find((x) => x.id === 'p1');
+    assert.equal(stored.cost, expected, 'stored value is the recomputed one');
+});
+
+test('a supplied pricing table drives the recomputation', () => {
+    const f = writeLedger('reprice2.jsonl', [
+        { id: 'q1', ts: '2026-06-06T00:00:00Z', agent: 'x', model: 'custom-model-1', input: 100, output: 0, cost: 50 },
+    ]);
+    const table = { 'custom-model-1': { input_cost_per_token: 0.01, output_cost_per_token: 0.02 } };
+    const r = importLedger([f], { dryRun: true, table });
+    assert.equal(r.records[0].cost, 1);
+});

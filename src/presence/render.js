@@ -1,6 +1,26 @@
 'use strict';
 
+const path = require('path');
+const { ROOT, readJson } = require('../paths');
+
 const DEFAULT_FRESHNESS_MS = 2 * 60 * 1000;
+
+// Presence publishes project, model, tool name, token total and cost to
+// Discord. Project names are the most identifying part, so they can be
+// withheld: TT_PRESENCE_REDACT_PROJECT=1 in the environment, or
+// "redactProject": true in ~/.token-tracker/presence.json. An explicit
+// opts.redactProject (true/false) wins over both.
+const TRUTHY = new Set(['1', 'true', 'yes', 'on']);
+let cfgCache = { at: 0, value: false };
+
+function redactProjectSetting(env = process.env, now = Date.now()) {
+    if (env.TT_PRESENCE_REDACT_PROJECT !== undefined) return TRUTHY.has(String(env.TT_PRESENCE_REDACT_PROJECT).toLowerCase());
+    if (now - cfgCache.at > 30000) {
+        const cfg = readJson(path.join(ROOT, 'presence.json'), {}) || {};
+        cfgCache = { at: now, value: cfg.redactProject === true };
+    }
+    return cfgCache.value;
+}
 
 function truncate(s, n = 128) {
     s = String(s);
@@ -66,6 +86,7 @@ function missingSet(state) {
 function renderPresenceActivity(state, opts = {}) {
     const now = opts.now == null ? Date.now() : opts.now;
     const freshnessMs = opts.freshnessMs || DEFAULT_FRESHNESS_MS;
+    const redact = opts.redactProject === undefined ? redactProjectSetting(process.env) : !!opts.redactProject;
     if (!state || state.status === 'idle') {
         return {
             details: 'token-tracker idle',
@@ -86,7 +107,7 @@ function renderPresenceActivity(state, opts = {}) {
     const tokens = tokenTotal(state.tokens);
 
     const details = fresh
-        ? agent + ' recent · ' + project
+        ? agent + ' recent' + (redact ? '' : ' · ' + project)
         : agent + ' idle · stale ' + ageLabel(ageMs) + ' ago';
 
     const parts = [];
@@ -97,6 +118,7 @@ function renderPresenceActivity(state, opts = {}) {
     parts.push(formatCost(state.cost));
     for (const field of missing) {
         const label = field + ' missing';
+        if (redact && field === 'project') continue;
         if (!parts.includes(label) && (field === 'project' || field === 'model')) parts.push(label);
     }
 
@@ -173,6 +195,7 @@ function renderMultiplexActivity(combined, opts = {}) {
 
 module.exports = {
     DEFAULT_FRESHNESS_MS,
+    redactProjectSetting,
     ageLabel,
     formatCost,
     renderMultiplexActivity,

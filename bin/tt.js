@@ -89,14 +89,32 @@ Data:
 Cloud sync (tt.agiftofflame.com — auto-push on after login):
   tt login [--no-auto-push]        sign in with GitHub device flow, save the
                                    minted device token to remote.json (0600)
-  tt login <token>                 save a device token directly (same effect)
+  tt login -                       read the device token from stdin (preferred over
+                                   an argument: no shell history / process list)
+  tt login <token>                 save a device token directly (lands in shell history)
   tt push [--since ISO]            push new local records to the server (idempotent)
-  tt remote status                 show sign-in state + last-push timestamp
+  tt remote status                 show sign-in state, org/member, device id, last push
   tt remote auto-push on|off       toggle auto-push after tt sync
+  tt remote restore                bring back the sign-in replaced by tt enroll/login
+  tt whoami                        same as tt remote status
+
+Teams / organisations:
+  tt enroll <code> [--force]       join an org with an enrollment code from your
+                                   admin (prints what is collected, turns on
+                                   auto-push, pushes once). Refuses to replace an
+                                   existing sign-in without --force (or a "y" at
+                                   the prompt); the old one is kept for restore.
+  tt attribution install           shared hosts only: SessionStart hook that maps
+                                   Claude sessions to $TT_MEMBER (a handle)
+  tt attribution uninstall         remove that hook (presence hooks untouched)
+  tt attribution status            hook installed? $TT_MEMBER set? sessions mapped
 
 Sources: Claude Code, Codex CLI, OpenCode (automatic). Anything else via
 "tt log" or JSONL files dropped in ${ROOT}/inbox/.
 `;
+
+// Flags that never take a value, so `tt enroll --force CODE` keeps CODE positional.
+const BOOLEAN_FLAGS = new Set(['force', 'no-auto-push', 'github']);
 
 function parseArgs(argv) {
     const args = { _: [], flags: {} };
@@ -105,7 +123,7 @@ function parseArgs(argv) {
         if (a.startsWith('--')) {
             const key = a.slice(2);
             const next = argv[i + 1];
-            if (next !== undefined && !next.startsWith('--')) {
+            if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith('--')) {
                 args.flags[key] = next;
                 i++;
             } else {
@@ -116,6 +134,39 @@ function parseArgs(argv) {
         }
     }
     return args;
+}
+
+// Token for `tt login -`: first non-empty line (or all) of stdin, max 4 KB, 5 s.
+function readTokenFromStdin(stdin = process.stdin) {
+    return new Promise((resolve) => {
+        let raw = '';
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try { stdin.pause(); } catch { /* ignore */ }
+            resolve((raw.split(/\r?\n/).map((l) => l.trim()).find(Boolean)) || '');
+        };
+        const timer = setTimeout(finish, 5000);
+        if (stdin.isTTY) process.stderr.write('paste the device token and press Enter: ');
+        stdin.setEncoding('utf8');
+        stdin.on('data', (d) => {
+            raw += d;
+            if (raw.length > 4096 || /\n/.test(raw)) finish();
+        });
+        stdin.on('end', finish);
+        stdin.on('error', finish);
+    });
+}
+
+// y/N prompt on the terminal; false when there is no interactive terminal.
+function confirmOnTty(question) {
+    if (!process.stdin.isTTY || !process.stdout.isTTY) return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const rl = require('readline').createInterface({ input: process.stdin, output: process.stdout });
+        rl.question(question + ' [y/N] ', (answer) => { rl.close(); resolve(/^y(es)?$/i.test(String(answer).trim())); });
+    });
 }
 
 function printPushResult(r) {
@@ -251,6 +302,10 @@ async function main() {
             }
             console.log('total new records: ' + res.total
                 + (res.pricing.live ? '' : '  (pricing: offline/stale table)'));
+            if (res.invalid) console.error('warning: dropped ' + res.invalid + ' invalid record(s) (bad ts/numbers)');
+            for (const [name, msg] of Object.entries(res.errors || {})) {
+                console.error('warning: collector ' + name + ' failed: ' + msg);
+            }
             for (const w of require('../src/budget').thresholdWarnings()) console.log(w);
             if (res.push) printPushResult(res.push);
             else if (res.pushError) {
@@ -281,7 +336,11 @@ async function main() {
             const pricing = await getPricing({ offline });
             const { costFor } = require('../src/pricing');
             const { cost, priced } = costFor(pricing.table, rec.model, rec.provider, rec);
-            store.append([{ ...rec, cost, priced }]);
+            const wrote = store.append([{ ...rec, cost, priced }]);
+            if (!wrote.written) {
+                console.error('record rejected: invalid ts (ISO date) or token values');
+                process.exit(1);
+            }
             console.log('recorded: ' + rec.agent + ' / ' + rec.model
                 + '  in=' + rec.input + ' out=' + rec.output
                 + '  cost=$' + cost.toFixed(4) + (priced ? '' : ' (no pricing found)'));
@@ -290,12 +349,15 @@ async function main() {
 
         case 'subsidy': {
             const subs = require('../src/subscriptions');
+            const { isSafeKey } = require('../src/validate');
             if (args.flags.set) {
-                const fees = {};
+                const fees = Object.create(null);
                 for (const pair of String(args.flags.set).split(',')) {
                     const m = pair.trim().match(/^([a-z0-9_]+)\.([a-z0-9_]+)=(-?\d+(?:\.\d+)?)$/i);
                     if (!m) { console.error('bad --set "' + pair + '" (want provider.plan=USD)'); process.exit(1); }
-                    (fees[m[1]] = fees[m[1]] || {})[m[2]] = Number(m[3]);
+                    if (!isSafeKey(m[1]) || !isSafeKey(m[2])) { console.error('bad --set "' + pair + '" (reserved provider/plan name)'); process.exit(1); }
+                    if (!Object.hasOwn(fees, m[1])) fees[m[1]] = Object.create(null);
+                    fees[m[1]][m[2]] = Number(m[3]);
                 }
                 const cfg = subs.saveConfig({ fees });
                 console.log('saved fees to ' + subs.SUBS_FILE);
@@ -397,7 +459,7 @@ async function main() {
                 const recs = exp.ledger(period, opts);
                 const out = exp.toJsonl(recs);
                 if (args.flags.out) {
-                    require('fs').writeFileSync(String(args.flags.out), out + '\n');
+                    require('fs').writeFileSync(String(args.flags.out), out + '\n', { mode: 0o600 });
                     console.error('wrote ' + recs.length + ' records to ' + args.flags.out);
                 } else {
                     console.log(out);
@@ -407,7 +469,7 @@ async function main() {
             const data = args.flags.records ? exp.records(period, opts) : exp.aggregate(period, by, opts);
             const out = (args.flags.md ? exp.toMd : exp.toCsv)(data);
             if (args.flags.out) {
-                require('fs').writeFileSync(String(args.flags.out), out + '\n');
+                require('fs').writeFileSync(String(args.flags.out), out + '\n', { mode: 0o600 });
                 console.error('wrote ' + data.rows.length + ' rows to ' + args.flags.out);
             } else {
                 console.log(out);
@@ -427,7 +489,9 @@ async function main() {
                 if (!fs.existsSync(f)) { console.error('no such file: ' + f); process.exit(1); }
             }
             const dryRun = !!args.flags['dry-run'];
-            const r = importLedger(files, { dryRun });
+            const { getPricing } = require('../src/pricing');
+            const pricing = await getPricing({ offline: true });
+            const r = importLedger(files, { dryRun, table: pricing.table });
             console.log((dryRun ? '[dry-run] ' : '')
                 + r.total + ' records in ' + r.files + ' file(s); '
                 + r.added + ' new, ' + r.duplicate + ' duplicate'
@@ -509,15 +573,33 @@ async function main() {
 
         case 'login': {
             // Endpoint is baked in (src/remote.js). Auto-push defaults on; pass
-            // --no-auto-push to opt out. `tt login <token>` saves a token
-            // directly; bare `tt login` runs the GitHub device flow.
+            // --no-auto-push to opt out. `tt login -` reads the token from stdin,
+            // `tt login <token>` takes it as an argument (visible in shell
+            // history and the process list), bare `tt login` runs the GitHub
+            // device flow.
             const { saveRemote, loginWithGithubDevice, endpoint } = require('../src/remote');
             const autoPush = !args.flags['no-auto-push'];
-            const token = args._[1];
+            let token = args._[1];
+            if (token === '-') {
+                token = await readTokenFromStdin();
+                if (!token) {
+                    console.error('error: no token on stdin (usage: echo "$TOKEN" | tt login -)');
+                    process.exit(1);
+                }
+            } else if (token) {
+                console.error('warning: a token given as an argument is stored in your shell history and visible in the process list.');
+                console.error('         prefer: tt login -   (reads it from stdin), then clear that history entry.');
+            }
             if (token && !args.flags.github) {
-                saveRemote({ token, autoPush });
+                if (/\s/.test(token) || token.length > 512) {
+                    console.error('error: that does not look like a device token');
+                    process.exit(1);
+                }
+                const { stripControl } = require('../src/sanitize');
+                const base = endpoint();
+                saveRemote({ token: stripControl(token), autoPush }, { backup: true });
                 console.log('saved remote config (remote.json)');
-                console.log('endpoint: ' + endpoint());
+                console.log('endpoint: ' + base);
                 console.log('auto-push: ' + (autoPush ? 'on' : 'off'));
                 return;
             }
@@ -532,18 +614,95 @@ async function main() {
             return;
         }
 
+        case 'enroll': {
+            const { enroll } = require('../src/remote');
+            const code = args._[1];
+            if (!code) {
+                console.error('usage: tt enroll <code>   (code from your org admin, e.g. TT-XXXX-XXXX-XXXX)');
+                process.exit(1);
+            }
+            await enroll(code, {
+                autoPush: !args.flags['no-auto-push'],
+                force: !!args.flags.force,
+                confirm: confirmOnTty,
+                log: (m) => console.log(m),
+            });
+            // First push: collect (so accounts are attached) and push in one go.
+            try {
+                const res = await sync({ offline, push: true });
+                if (res.push) printPushResult(res.push);
+                else if (res.pushError) {
+                    console.error('warning: first push failed: ' + res.pushError + ' (will retry on next sync)');
+                }
+            } catch (err) {
+                console.error('warning: first push failed: ' + (err && err.message ? err.message : err));
+            }
+            return;
+        }
+
+        case 'hook': {
+            const { runHook } = require('../src/attribution');
+            if (!(await runHook(args._[1]))) {
+                console.error('unknown hook: ' + args._[1] + ' (try: session-start)');
+                process.exit(1);
+            }
+            return;
+        }
+
+        case 'attribution': {
+            const attr = require('../src/attribution');
+            const sub = args._[1] || 'status';
+            if (sub === 'install') {
+                const r = attr.installAttribution();
+                console.log('installed shared-host attribution hook in ' + r.file);
+                console.log('each member sets TT_MEMBER=<handle> (a-z 0-9 . _ -, max 40) in their shell profile or ssh SetEnv.');
+                console.log('prefer one Linux account per member where you can: that needs no hook.');
+            } else if (sub === 'uninstall') {
+                const r = attr.uninstallAttribution();
+                console.log('removed attribution hook from ' + r.file + ' (other hooks untouched)');
+            } else if (sub === 'status') {
+                const s = attr.attributionStatus();
+                console.log('hook installed: ' + (s.installed ? 'yes' : 'no') + '  (' + s.settingsFile + ')');
+                if (s.settingsError) console.log('warning: ' + s.settingsError);
+                console.log('TT_MEMBER: ' + (s.member ? s.member
+                    : s.memberRaw ? 'invalid (need [a-z0-9._-]{1,40})' : 'not set in this shell'));
+                console.log('sessions mapped: ' + s.sessions + '  (' + s.mapFile + ')');
+            } else {
+                console.error('unknown attribution subcommand: ' + sub + ' (try: install|uninstall|status)');
+                process.exit(1);
+            }
+            return;
+        }
+
+        case 'whoami':
         case 'remote': {
-            const sub = args._[1];
+            const sub = cmd === 'whoami' ? 'status' : args._[1];
             if (sub === 'status' || !sub) {
                 const { remoteStatus } = require('../src/remote');
                 const s = remoteStatus();
+                if (s.endpointError) console.log('warning: ' + s.endpointError);
                 if (!s.configured) {
-                    console.log('remote: not signed in — run tt login');
+                    console.log('remote: not signed in — run tt login (or tt enroll <code>)');
+                    if (s.endpointOverridden) console.log('TT_ENDPOINT is set (overrides the default server)');
                 } else {
-                    console.log('endpoint: ' + s.endpoint);
+                    console.log('endpoint: ' + s.endpoint
+                        + (s.endpointOverridden ? '  (OVERRIDDEN by TT_ENDPOINT — not the default server)' : ''));
+                    if (s.org) console.log('org: ' + (s.org.name || s.org.slug) + (s.org.slug && s.org.name ? ' (' + s.org.slug + ')' : ''));
+                    if (s.member) {
+                        console.log('member: ' + (s.member.handle || s.member.displayName)
+                            + (s.member.role ? ' [' + s.member.role + ']' : ''));
+                    }
+                    console.log('device: ' + s.deviceId);
+                    if (s.envelope === 'legacy') console.log('wire: legacy (server rejected v2 envelope; re-probes daily)');
                     console.log('auto-push: ' + (s.autoPush ? 'on' : 'off'));
                     console.log('last push: ' + (s.pushedAt || 'never'));
                 }
+            } else if (sub === 'restore') {
+                const { restoreRemote } = require('../src/remote');
+                const r = restoreRemote();
+                console.log('restored the previous sign-in'
+                    + (r.org ? ' (' + (r.org.name || r.org.slug) + ')' : '')
+                    + '; the one it replaced is kept as remote.json.bak (run restore again to swap back)');
             } else if (sub === 'auto-push') {
                 const value = args._[2];
                 if (value !== 'on' && value !== 'off') {
@@ -559,7 +718,7 @@ async function main() {
                 saveRemote({ ...cfg, autoPush: value === 'on' });
                 console.log('auto-push: ' + value);
             } else {
-                console.error('unknown remote subcommand: ' + sub + ' (try: tt remote status)');
+                console.error('unknown remote subcommand: ' + sub + ' (try: status|auto-push|restore)');
                 process.exit(1);
             }
             return;

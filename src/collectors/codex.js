@@ -11,6 +11,8 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
+const { forEachLine } = require('./tail');
+
 const NAME = 'codex';
 
 function rolloutFiles() {
@@ -38,46 +40,49 @@ function collect(state) {
         const fst = st[file] || (st[file] = { offset: 0, line: 0, model: '' });
         if (fst.offset > size) { fst.offset = 0; fst.line = 0; }
         if (fst.offset === size) continue;
-        let text;
+        let res;
         try {
-            const fd = fs.openSync(file, 'r');
-            const buf = Buffer.alloc(size - fst.offset);
-            fs.readSync(fd, buf, 0, buf.length, fst.offset);
-            fs.closeSync(fd);
-            text = buf.toString('utf8');
-        } catch { continue; }
-        const lastNl = text.lastIndexOf('\n');
-        if (lastNl === -1) continue;
-        fst.offset += Buffer.byteLength(text.slice(0, lastNl + 1), 'utf8');
-        for (const line of text.slice(0, lastNl).split('\n')) {
-            fst.line++;
-            if (!line) continue;
-            let e;
-            try { e = JSON.parse(line); } catch { continue; }
-            const p = e.payload || {};
-            if ((e.type === 'turn_context' || e.type === 'session_meta') && p.model) {
-                fst.model = p.model;
-                continue;
-            }
-            if (e.type !== 'event_msg' || p.type !== 'token_count') continue;
-            const u = (p.info && p.info.last_token_usage) || null;
-            if (!u) continue;
-            const cached = u.cached_input_tokens || 0;
-            records.push({
-                id: NAME + ':' + path.basename(file) + ':' + fst.line,
-                ts: e.timestamp || new Date().toISOString(),
-                agent: NAME,
-                model: fst.model || 'gpt-5',
-                provider: 'openai',
-                // Codex input_tokens includes cached tokens — split them out
-                input: Math.max(0, (u.input_tokens || 0) - cached),
-                output: (u.output_tokens || 0),
-                cacheRead: cached,
-                cacheWrite: 0,
+            // Bounded, chunked read: a huge backlog is consumed over several
+            // passes instead of being loaded into memory at once.
+            res = forEachLine(file, fst.offset, size, (line) => {
+                fst.line++;
+                if (!line) return;
+                // One malformed or hostile line must never abort the pass (that
+                // would drop the whole batch) — skip it and keep advancing.
+                try { handleLine(line, file, fst, records); } catch { /* skip bad line */ }
             });
-        }
+        } catch { continue; }
+        fst.offset = res.offset;
     }
     return records;
+}
+
+function handleLine(line, file, fst, records) {
+    const e = JSON.parse(line);
+    if (!e || typeof e !== 'object') return;
+    const p = e.payload && typeof e.payload === 'object' ? e.payload : {};
+    if (e.type === 'session_meta' && typeof p.id === 'string' && p.id) fst.session = p.id;
+    if ((e.type === 'turn_context' || e.type === 'session_meta') && typeof p.model === 'string' && p.model) {
+        fst.model = p.model;
+        return;
+    }
+    if (e.type !== 'event_msg' || p.type !== 'token_count') return;
+    const u = (p.info && p.info.last_token_usage) || null;
+    if (!u || typeof u !== 'object') return;
+    const cached = u.cached_input_tokens || 0;
+    records.push({
+        id: NAME + ':' + path.basename(file) + ':' + fst.line,
+        ts: e.timestamp || new Date().toISOString(),
+        agent: NAME,
+        model: fst.model || 'gpt-5',
+        provider: 'openai',
+        // Codex input_tokens includes cached tokens — split them out
+        input: Math.max(0, (u.input_tokens || 0) - cached),
+        output: (u.output_tokens || 0),
+        cacheRead: cached,
+        cacheWrite: 0,
+        ...(fst.session ? { session: fst.session } : {}),
+    });
 }
 
 module.exports = { name: NAME, collect };

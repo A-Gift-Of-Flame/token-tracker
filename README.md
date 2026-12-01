@@ -32,6 +32,12 @@ re-running just updates and re-checks each step. It also installs the always-on
 Discord presence service if you set `TT_PRESENCE=1` first (see
 [Discord Rich Presence](#discord-rich-presence)).
 
+The installer pins what it installs: it checks out the latest `v*` release tag
+(or the repository HEAD with a warning when there are no tags). Set
+`TT_REF=<tag|commit>` (`$env:TT_REF` in PowerShell) to pin an exact version. It
+will not replace an existing `~/.local/bin/tt` that is not a token-tracker link
+unless you set `TT_FORCE=1`.
+
 > **Windows installs from before 2026-09-29:** the installer could print "Done"
 > without installing the background service (`Access is denied` without an admin
 > shell), and then usage only synced when you ran `tt` by hand. Check with
@@ -97,7 +103,10 @@ tt serve --interval 30
 
 The dashboard binds to `127.0.0.1`, uses hand-written HTML/CSS/SVG, and runs in
 the foreground. Its refresh timer is tied to the `tt serve` process and dies
-with Ctrl-C.
+with Ctrl-C. It only answers requests whose `Host` is `127.0.0.1`, `localhost`
+or `[::1]` on its own port (DNS-rebinding guard), sends no CORS headers, and
+the page it serves carries a per-run token that every state-changing request
+(`POST`, JSON only, same origin) must present.
 
 ## Manual And JSONL Import
 
@@ -109,6 +118,9 @@ tt import ledger.jsonl
 
 Drop JSONL files into `~/.token-tracker/inbox/` and run `tt sync` for bulk
 imports. Native ledger imports dedupe by record id, so re-importing is safe.
+Every record from the inbox, a ledger or an agent transcript is validated
+before it is stored (ISO `ts`, finite non-negative token counts, bounded cost,
+capped strings); invalid records are dropped and counted, never stored.
 
 ## Budgets, Subsidy, And Repricing
 
@@ -132,16 +144,77 @@ this up for you; the commands below are the manual path.
 
 ```bash
 tt login                 # GitHub device flow; saves the minted device token
-tt login <device-token>  # or paste a token directly (same effect)
+echo "$TOKEN" | tt login -   # token from stdin (keeps it out of shell history)
+tt login <device-token>  # token as an argument works but lands in shell history (warned)
 tt push                  # push new local records now
 tt remote status         # sign-in state + last-push time
 tt remote auto-push off  # opt out of automatic push (re-enable with: on)
+tt remote restore        # bring back the sign-in that tt login/enroll replaced
 ```
 
 `tt push` uploads local ledger records to `/api/ingest`. Pushes are idempotent —
 the server dedupes by record id, so re-pushing never double-counts. Pass
 `--no-auto-push` at login if you want to push only manually. Dev-only: set
-`TT_ENDPOINT` to point the CLI at a throwaway server instead of production.
+`TT_ENDPOINT` to point the CLI at a throwaway server instead of production; it
+must be `https://` unless the host is `localhost`, `127.0.0.0/8` or `::1`, and
+`tt remote status` shows the active endpoint and flags an override. Replacing a
+device token keeps the previous `remote.json` as `remote.json.bak` (0600).
+
+## Teams / Organisations
+
+Teams share one dashboard on tt.agiftofflame.com. An org admin creates an
+enrollment code for you; on each machine you use:
+
+```bash
+tt enroll TT-XXXX-XXXX-XXXX   # redeem the code, print the disclosure, turn on auto-push, push once
+tt enroll CODE --force        # needed when this device already holds a sign-in (e.g. your personal token)
+tt remote restore             # undo: go back to the sign-in enroll replaced
+tt whoami                     # org, member, device id (same as: tt remote status)
+```
+
+Each machine (one OS user profile = one `~/.token-tracker`) gets a stable random
+`deviceId` in `~/.token-tracker/device.json`, sent with every push together with
+hostname, OS, OS user and client version. Members see their own usage and the
+team leaderboard; org owners/admins see every member, device and subscription.
+
+**Exactly what is sent** (nothing else leaves the machine):
+
+- Per request record: record id, timestamp, agent, model, token counts
+  (input / output / cache read / cache write), cost, **project folder basename**
+  (not the path), **session id**, whether it was a subagent turn, **tool names with
+  call counts** (e.g. `Read: 3`; never tool inputs or outputs), an opaque
+  subscription-account key, and (shared hosts only) the `TT_MEMBER` handle.
+- Per push, about the device: **deviceId** (random UUID), **hostname**, **OS name**,
+  **OS username** and the client version. This is sent on every push, also on a
+  personal (non-org) sign-in.
+- Per push, about subscription accounts: only the accounts that records in that
+  batch belong to: account key (first 16 hex of `sha256("<provider>:<account id>")`),
+  provider, **plan** and rate-limit tier, organisation name (any email-looking text
+  in it is masked), and the **masked email** (`a***@example.com`: first character
+  and domain only; the full address and raw account id are never sent).
+- `tt enroll` additionally sends the enrollment code and the device descriptor.
+
+**Never collected:** prompts or replies, file contents or paths (beyond the
+project folder name), tool inputs or outputs, full emails, credentials or access
+tokens of your provider logins, or anyone else's data.
+
+### Shared hosts (several people on one VPS)
+
+Prefer **one Linux account per member**: each gets its own device, no setup.
+If people must share one account, set `TT_MEMBER=<handle>` in each member's shell
+profile (or ssh `SetEnv`; handle = `a-z 0-9 . _ -`, max 40 chars) and run once:
+
+```bash
+tt attribution install     # adds a Claude Code SessionStart hook (tt hook session-start)
+tt attribution status      # hook installed? TT_MEMBER set? sessions mapped
+tt attribution uninstall   # removes only that hook; presence hooks are untouched
+```
+
+The hook records `session id -> TT_MEMBER` in `~/.token-tracker/sessions-map.jsonl`
+(entries older than 30 days are pruned; the hook exits within about a second, has a
+5 s Claude Code `timeout`, and never prints) and records of that session carry a
+`memberHint`. The server only honours it when
+an admin flagged the device as a shared host. Without `TT_MEMBER` the hook does nothing.
 
 ## Always-On Background Sync
 
@@ -198,6 +271,18 @@ tt service uninstall --presence   # remove presence only; sync keeps running
 With the one-line installer, set `TT_PRESENCE=1` before running it
 (`$env:TT_PRESENCE='1'` in PowerShell).
 
+**What presence publishes.** Presence sends the following to Discord, which
+shows it on your profile to anyone who can see your activity: the agent name,
+the **project** (working-directory name), the **model**, the current tool
+activity (tool name only), the **token total** and the **cost** of the latest
+session, plus how long it has been running. Nothing else (no prompts, file
+contents or paths) is sent. If project names are sensitive, withhold them with
+`TT_PRESENCE_REDACT_PROJECT=1` in the environment, or `"redactProject": true`
+in `~/.token-tracker/presence.json`; the rest is still published, so stop
+presence entirely (`tt service uninstall --presence`) if that is not acceptable.
+On Linux/macOS the Discord socket is only used if it is a socket owned by your
+own user.
+
 Presence is truthful by design: it reflects actual live state and never
 fabricates fields — stale data shows as stale, session-end-only usage is not
 labelled "live", and missing fields are shown as missing rather than invented.
@@ -214,8 +299,24 @@ Default local files:
 ~/.token-tracker/pricing.json
 ~/.token-tracker/inbox/
 ~/.token-tracker/remote.json
+~/.token-tracker/device.json
+~/.token-tracker/accounts.json
+~/.token-tracker/sessions-map.jsonl
 ~/.token-tracker/presence.json
 ```
+
+Everything under `~/.token-tracker` is created owner-only (directories 0700, files
+0600, set when each file is created). On Windows the POSIX mode bits are ignored by
+Node, so protection relies on the default ACL of your user profile; keep
+`TOKEN_TRACKER_DIR` inside it. Claude Code's `settings.json` is edited only by
+`tt presence install` / `tt attribution install`: an unparseable file is never
+touched (the command aborts), a BOM and symlinks are preserved, nothing is written
+when nothing changes, and uninstall removes only the tracker's own hook.
+
+Freshness note: records of a Claude reply that is still being written are held back
+(up to 30 s after the transcript last changed) before entering the local ledger,
+so `tt today` and pushes can lag the very latest reply by that long; Discord
+presence reads transcripts directly and is not delayed.
 
 Records stay on the machine until you sign in; after that, auto-push uploads
 them to tt.agiftofflame.com on each sync (turn it off with

@@ -17,8 +17,8 @@ function toolLabel(name) {
     return label.length > 24 ? label.slice(0, 23) + '...' : label;
 }
 
-function claudeProjectsDir(home = os.homedir()) {
-    return path.join(home, '.claude', 'projects');
+function claudeProjectsDir(home = os.homedir(), env = process.env) {
+    return require('../claude-config').projectsDir(env, home);
 }
 
 function newestTranscript(projectsDir, fsObj = fs) {
@@ -185,7 +185,7 @@ function normalizeClaudeTranscript(transcript, entries, opts = {}) {
 
 function readClaudePresenceState(opts = {}) {
     const fsObj = opts.fs || fs;
-    const transcript = newestTranscript(opts.projectsDir || claudeProjectsDir(opts.home), fsObj);
+    const transcript = newestTranscript(opts.projectsDir || claudeProjectsDir(opts.home, opts.env), fsObj);
     const entries = transcript ? parseJsonlFile(transcript.file, fsObj, opts.maxParseBytes || MAX_PARSE_BYTES) : [];
     return normalizeClaudeTranscript(transcript, entries, opts);
 }

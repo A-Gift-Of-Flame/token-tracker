@@ -47,9 +47,14 @@ function toJsonl(records) {
     return records.map((r) => JSON.stringify(r)).join('\n');
 }
 
+// CSV formula injection: a text cell that starts with = + - @ tab or CR is
+// executed as a formula by spreadsheet apps (agent/model/project names are
+// untrusted). Prefix a single quote, the spreadsheet convention for "text".
+// Real numbers are left alone so negative values stay numeric.
 function csvCell(v) {
-    const s = String(v);
-    return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+    let s = String(v);
+    if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s;
+    return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
 function toCsv({ headers, rows }) {

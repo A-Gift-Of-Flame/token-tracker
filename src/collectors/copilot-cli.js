@@ -32,22 +32,52 @@ function sessionDirs(copilotRoot) {
     return entries.map(e => ({ id: e, dir: path.join(stateDir, e) }));
 }
 
+// events.jsonl can be huge. The two events we need sit at the ends of the file
+// (session.start first, session.shutdown last), so above MAX_FULL_READ only a
+// head and a tail window are read instead of the whole file.
+const MAX_FULL_READ = 32 * 1024 * 1024;
+const HEAD_BYTES = 1024 * 1024;
+const TAIL_BYTES = 8 * 1024 * 1024;
+const MAX_LINE = 1024 * 1024;
+
+function readWindow(fd, pos, len) {
+    const buf = Buffer.alloc(len);
+    const n = fs.readSync(fd, buf, 0, len, pos);
+    return buf.toString('utf8', 0, n);
+}
+
+function readEventLines(eventsFile) {
+    const fd = fs.openSync(eventsFile, 'r');
+    try {
+        const size = fs.fstatSync(fd).size;
+        if (size <= MAX_FULL_READ) return readWindow(fd, 0, size).split('\n');
+        const head = readWindow(fd, 0, HEAD_BYTES).split('\n');
+        head.pop(); // possibly cut mid-line
+        const tail = readWindow(fd, size - TAIL_BYTES, TAIL_BYTES).split('\n');
+        tail.shift(); // starts mid-line
+        return head.concat(tail);
+    } finally {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+    }
+}
+
 function parseSession(eventsFile) {
-    let text;
-    try { text = fs.readFileSync(eventsFile, 'utf8'); } catch { return null; }
+    let lines;
+    try { lines = readEventLines(eventsFile); } catch { return null; }
 
     let cwd = null;
     let shutdown = null;
 
-    for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
+    for (const line of lines) {
+        if (!line.trim() || line.length > MAX_LINE) continue;
         let e;
         try { e = JSON.parse(line); } catch { continue; }
+        if (!e || typeof e !== 'object') continue;
 
-        if (e.type === 'session.start' && e.data && e.data.context) {
+        if (e.type === 'session.start' && e.data && e.data.context && typeof e.data.context.cwd === 'string') {
             cwd = e.data.context.cwd || null;
         }
-        if (e.type === 'session.shutdown' && e.data && e.data.modelMetrics) {
+        if (e.type === 'session.shutdown' && e.data && e.data.modelMetrics && typeof e.data.modelMetrics === 'object') {
             shutdown = { data: e.data, timestamp: e.timestamp };
         }
     }
@@ -56,6 +86,15 @@ function parseSession(eventsFile) {
 
     return { cwd, shutdown };
 }
+
+// ISO string for an untrusted date value, or null when it is not a real date.
+function isoOrNull(v) {
+    if (typeof v !== 'string' && typeof v !== 'number') return null;
+    const d = new Date(v);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+const MAX_SESSION_FAILURES = 3;
 
 function collect(state, copilotRoot) {
     const processed = new Set(state.processedSessions || []);
@@ -67,34 +106,45 @@ function collect(state, copilotRoot) {
         const eventsFile = path.join(dir, 'events.jsonl');
         if (!fs.existsSync(eventsFile)) continue;
 
-        const parsed = parseSession(eventsFile);
-        if (!parsed) continue; // still active
+        try {
+            const parsed = parseSession(eventsFile);
+            if (!parsed) continue; // still active
 
-        const { cwd, shutdown } = parsed;
-        const { modelMetrics, sessionStartTime } = shutdown.data;
-        const ts = sessionStartTime
-            ? new Date(sessionStartTime).toISOString()
-            : shutdown.timestamp;
-        const project = cwd ? path.basename(cwd) : null;
+            const { cwd, shutdown } = parsed;
+            const { modelMetrics, sessionStartTime } = shutdown.data;
+            const ts = isoOrNull(sessionStartTime) || isoOrNull(shutdown.timestamp);
+            const project = cwd ? path.basename(cwd) : null;
 
-        for (const [model, metrics] of Object.entries(modelMetrics)) {
-            const u = metrics.usage || {};
-            if (!(u.inputTokens || u.outputTokens || u.cacheReadTokens || u.cacheWriteTokens)) continue;
-            records.push({
-                id: NAME + ':' + sessionId + ':' + model,
-                ts,
-                agent: NAME,
-                model,
-                provider: providerFor(model),
-                input: u.inputTokens || 0,
-                output: u.outputTokens || 0,
-                cacheRead: u.cacheReadTokens || 0,
-                cacheWrite: u.cacheWriteTokens || 0,
-                ...(project ? { project } : {}),
-            });
+            if (ts) {
+                for (const model of Object.keys(modelMetrics)) {
+                    const metrics = modelMetrics[model];
+                    if (!metrics || typeof metrics !== 'object') continue;
+                    const u = metrics.usage && typeof metrics.usage === 'object' ? metrics.usage : {};
+                    if (!(u.inputTokens || u.outputTokens || u.cacheReadTokens || u.cacheWriteTokens)) continue;
+                    records.push({
+                        id: NAME + ':' + sessionId + ':' + model,
+                        ts,
+                        agent: NAME,
+                        model,
+                        provider: providerFor(model),
+                        input: u.inputTokens || 0,
+                        output: u.outputTokens || 0,
+                        cacheRead: u.cacheReadTokens || 0,
+                        cacheWrite: u.cacheWriteTokens || 0,
+                        ...(project ? { project } : {}),
+                        session: sessionId,
+                    });
+                }
+            }
+            processed.add(sessionId);
+        } catch (err) {
+            // A session that keeps failing is skipped for good after a few
+            // tries so it can never wedge the collector.
+            const fails = state.failedSessions || (state.failedSessions = {});
+            fails[sessionId] = (fails[sessionId] || 0) + 1;
+            if (fails[sessionId] >= MAX_SESSION_FAILURES) { processed.add(sessionId); delete fails[sessionId]; }
+            console.error('token-tracker: copilot session ' + sessionId + ' skipped: ' + (err && err.message));
         }
-
-        processed.add(sessionId);
     }
 
     state.processedSessions = [...processed];
